@@ -8,19 +8,26 @@ from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Unio
 
 import numpy as np
 import optuna
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 from torch.nn import Module
 
 from leakpro.risk.schemas import UseCaseProfile
+from leakpro.utils.safe_io import to_jsonable
 from leakpro.utils.seed import MAX_SEED
 
 ArrayOrScalar = Union[np.ndarray, np.integer, int, list]
+
+# Free-form parameter dicts that are stored in JSON metadata (model_metadata.json, shadow-model
+# metadata). NumPy scalars/arrays and tensors are converted to plain Python values and tuples to
+# lists; anything that is not JSON-representable is rejected when the schema is built, so a
+# metadata object always survives model_dump_json -> model_validate_json unchanged.
+JsonDict = Annotated[Dict[str, Any], AfterValidator(lambda v: to_jsonable(v, "params"))]
 
 class OptimizerConfig(BaseModel):
     """Schema for optimizer parameters."""
 
     name: str = Field(..., description="Optimizer name")
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optimizer parameters")
+    params: Optional[JsonDict] = Field(default_factory=dict, description="Optimizer parameters")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -35,7 +42,7 @@ class LossConfig(BaseModel):
     """Schema for loss function parameters."""
 
     name: str = Field(..., description="Loss function name")
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Loss function parameters")
+    params: Optional[JsonDict] = Field(default_factory=dict, description="Loss function parameters")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -48,7 +55,7 @@ class LossConfig(BaseModel):
 class DataLoaderConfig(BaseModel):
     """Schema for loss function parameters."""
 
-    params: Dict[str, Any]
+    params: JsonDict
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
 class EvalModelConfig(BaseModel):
@@ -97,7 +104,7 @@ class TargetConfig(BaseModel):
     model_class: str = Field(..., description="Class name of the model")
     target_folder: str = Field(..., description="Directory where target model data is stored")
     data_path: str = Field(..., description="Path to dataset file")
-    dpsgd_path: Optional[str] = Field(default=None, description="Path to DP-SGD metadata file")
+    dpsgd_path: Optional[str] = Field(default=None, description="Path to the DP-SGD config JSON (dpsgd_config.json)")
     # TODO: Change data_path description to be more descriptive, i.e path to target (or private) dataset.
 
     # MINV-specific field - optional
@@ -155,7 +162,7 @@ class EvalOutput(BaseModel):
 
     accuracy: float = Field(..., ge=0, le=1, description="Accuracy of the model")
     loss: float = Field(..., description="Loss of the model")
-    extra: Dict[str, Any] = Field(default_factory=dict, description="Additional evaluation metrics")
+    extra: JsonDict = Field(default_factory=dict, description="Additional evaluation metrics")
 
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
@@ -184,7 +191,7 @@ class MIAMetaDataSchema(BaseModel):
     train_indices: List[int] = Field(..., min_length=1, description="Indices of training samples")
     test_indices: List[int] = Field(..., min_length=1, description="Indices of testing samples")
     num_train: int = Field(ge=0, description="Number of training samples")
-    init_params: Dict[str, Any] = Field(default_factory=dict, description="Model initialization parameters")
+    init_params: JsonDict = Field(default_factory=dict, description="Model initialization parameters")
     optimizer: OptimizerConfig = Field(..., description="Optimizer configuration")
     criterion: LossConfig = Field(..., description="Loss function configuration")
     data_loader: DataLoaderConfig = Field(..., description="DataLoader configuration")
@@ -198,13 +205,13 @@ class MIAMetaDataSchema(BaseModel):
 class ShadowModelTrainingSchema(BaseModel):
     """Schema for Shadow model metadata storage."""
 
-    init_params: Dict[str, Any] = Field(..., description="Model initialization parameters")
+    init_params: JsonDict = Field(..., description="Model initialization parameters")
     train_indices: List[int] = Field(..., description="Indices of training samples")
     num_train: int = Field(..., ge=0, description="Number of training samples")
     optimizer: str = Field(..., description="Optimizer name")
-    optimizer_params: Dict[str, Any] = Field(default_factory=dict, description="Optimizer parameters")
+    optimizer_params: JsonDict = Field(default_factory=dict, description="Optimizer parameters")
     criterion: str = Field(..., description="Criterion (loss function) name")
-    criterion_params: Dict[str, Any] = Field(default_factory=dict, description="Criterion parameters")
+    criterion_params: JsonDict = Field(default_factory=dict, description="Criterion parameters")
     epochs: int = Field(..., ge=1, description="Number of training epochs")
     batch_size: Optional[int] = Field(default=None, ge=1, description="Batch size used during training")
     train_result: EvalOutput = Field(..., description="Evaluation output for the training set")
@@ -219,7 +226,7 @@ class ShadowModelTrainingSchema(BaseModel):
 class DistillationModelTrainingSchema(BaseModel):
     """Schema for metadata storage for distillation."""
 
-    init_params: Dict[str, Any] = Field(..., description="Model initialization parameters")
+    init_params: JsonDict = Field(..., description="Model initialization parameters")
     train_indices: List[int] = Field(..., description="Indices of training samples used for distillation")
     num_train: int = Field(..., ge=0, description="Number of training samples used for distillation")
     optimizer: str = Field(..., description="Optimizer name")

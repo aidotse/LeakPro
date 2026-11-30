@@ -1,0 +1,513 @@
+#
+# Copyright 2023-2026 Lindholmen Science Park AB
+# SPDX-License-Identifier: Apache-2.0
+#
+"""The on-disk formats LeakPro reads and writes. None of them can execute code when loaded.
+
+LeakPro never reads or writes pickle (``pickle``, joblib's ``load``/``dump``, ``torch.load`` without
+``weights_only=True``): unpickling runs arbitrary code, and audits are routinely run on files that
+came from somewhere else (a model zoo, a vendor, a shared directory). Every artefact goes through
+this module instead:
+
+=====================  ===============================  ===========================================
+What                   Format                           Functions
+=====================  ===============================  ===========================================
+Population / dataset   ``.npz`` + embedded JSON header  :func:`save_population`,
+                                                        :func:`save_population_from_dataset`,
+                                                        :func:`load_population`
+Model weights          ``torch.save`` state dict        :func:`save_state_dict`, :func:`load_state_dict`
+                       (``.pt``), read with
+                       ``weights_only=True``
+Metadata and configs   JSON (pydantic where a schema    :func:`save_json`, :func:`load_json`
+                       exists)
+Array caches           ``.npz``                         :func:`save_arrays`, :func:`load_arrays`
+=====================  ===============================  ===========================================
+
+Population ``.npz`` layout
+--------------------------
+``__leakpro_population__`` is a 0-d unicode array holding a JSON header::
+
+    {"format_version": 1,
+     "arrays": {"data":       {"kind": "torch", "ragged": false, "dtype": "float32"},
+                "targets":    {"kind": "numpy", "ragged": false, "dtype": "int64"},
+                "param:mean": {"kind": "torch", "ragged": false, "dtype": "float32"}},
+     "params": {"pad_token_id": 50256}}
+
+``data`` and ``targets`` hold the arrays. Array-valued dataset parameters are stored as
+``param:<name>`` entries; scalars, strings, lists and dicts go into ``params``. Ragged data (an
+object array or list of 1-D arrays/tensors/strings, e.g. variable-length token ids) is stored flat as
+``<name>`` plus ``<name>__offsets`` (int64, length N+1) and comes back as an object-dtype NumPy array,
+so ``population.data[indices]`` still works.
+
+A plain ``.npz`` without the header is accepted too: the data array is read from the first of
+``data``/``x``/``X``/``features``/``samples`` and the targets from ``targets``/``y``/``Y``/``labels``/
+``label``.
+
+Files written with older LeakPro versions (``.pkl``) are refused with a pointer to
+``MIGRATING_FROM_PICKLE.md``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Optional, Union
+
+import numpy as np
+import torch
+from pydantic import BaseModel
+
+PathLike = Union[str, os.PathLike]
+
+#: Where the instructions for converting old pickle artefacts live.
+MIGRATION_DOC = "https://github.com/aidotse/LeakPro/blob/main/MIGRATING_FROM_PICKLE.md"
+
+#: Suffixes of files LeakPro used to read with pickle and now refuses.
+LEGACY_SUFFIXES = (".pkl", ".pickle", ".joblib")
+
+POPULATION_HEADER_KEY = "__leakpro_population__"
+POPULATION_FORMAT_VERSION = 1
+
+#: Keys searched, in order, for the data / target array in a plain ``.npz`` without a LeakPro header.
+DATA_KEYS = ("data", "x", "X", "features", "samples")
+TARGET_KEYS = ("targets", "y", "Y", "labels", "label")
+
+_PARAM_PREFIX = "param:"
+_OFFSETS_SUFFIX = "__offsets"
+# dtype kinds np.save writes without pickle: bool, ints, floats, complex, unicode, bytes, datetimes.
+_PLAIN_DTYPE_KINDS = set("biufcUSMm")
+
+
+class LegacyPickleFormatError(ValueError):
+    """Raised when LeakPro is pointed at a pickle file written by an older version."""
+
+
+class UnsupportedPopulationError(TypeError):
+    """Raised when a population holds something the safe ``.npz`` format cannot represent."""
+
+
+# ---------------------------------------------------------------------------------------------------
+# Legacy pickle files
+# ---------------------------------------------------------------------------------------------------
+def is_legacy_pickle_path(path: PathLike) -> bool:
+    """Return True if ``path`` has a pickle suffix LeakPro no longer reads."""
+    return str(path).lower().endswith(LEGACY_SUFFIXES)
+
+
+def legacy_pickle_error(path: PathLike, expected: Optional[str] = None) -> LegacyPickleFormatError:
+    """Build the error raised when an old ``.pkl`` artefact is found."""
+    what = f" Expected {expected} instead." if expected else ""
+    return LegacyPickleFormatError(
+        f"'{path}' is a pickle file. LeakPro no longer loads pickle files, because unpickling runs "
+        f"arbitrary code.{what} See {MIGRATION_DOC} for how to convert files you created yourself."
+    )
+
+
+def reject_legacy_pickle(path: PathLike, expected: Optional[str] = None) -> None:
+    """Raise :class:`LegacyPickleFormatError` if ``path`` names a pickle file."""
+    if is_legacy_pickle_path(path):
+        raise legacy_pickle_error(path, expected)
+
+
+def check_legacy_sibling(expected_path: PathLike, legacy_name: str) -> None:
+    """Raise a migration error if ``expected_path`` is missing but its old pickle sibling exists.
+
+    Used by loaders that look for a fixed filename (``target_model.pt``, ``model_metadata.json``) so a
+    folder written by an older LeakPro gets a clear message instead of a bare ``FileNotFoundError``.
+    """
+    expected_path = Path(expected_path)
+    legacy_path = expected_path.parent / legacy_name
+    if not expected_path.exists() and legacy_path.exists():
+        raise legacy_pickle_error(legacy_path, expected=f"'{expected_path.name}'")
+
+
+# ---------------------------------------------------------------------------------------------------
+# JSON
+# ---------------------------------------------------------------------------------------------------
+def to_jsonable(value: Any, where: str = "value") -> Any:  # noqa: ANN401
+    """Convert ``value`` to plain JSON types, or raise ``ValueError`` naming the offending entry.
+
+    NumPy scalars become Python scalars, NumPy arrays and tensors become (nested) lists, tuples
+    become lists. Dict keys must be strings. Anything else (functions, modules, arbitrary objects)
+    is rejected rather than silently stringified.
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind not in _PLAIN_DTYPE_KINDS - {"M", "m"}:
+            raise ValueError(f"{where}: array of dtype {value.dtype} is not JSON-representable")
+        return value.tolist()
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().tolist()
+    if isinstance(value, (list, tuple)):
+        return [to_jsonable(v, f"{where}[{i}]") for i, v in enumerate(value)]
+    if isinstance(value, Mapping):
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{where}: dict key {k!r} is not a string, so it cannot be stored as JSON")
+            out[k] = to_jsonable(v, f"{where}[{k!r}]")
+        return out
+    raise ValueError(
+        f"{where}: {type(value).__module__}.{type(value).__qualname__} is not JSON-representable. "
+        "Store plain numbers, strings, lists or dicts (convert arrays and tensors first)."
+    )
+
+
+def save_json(obj: Union[BaseModel, Mapping[str, Any]], path: PathLike) -> None:
+    """Write a pydantic model or a dict as JSON.
+
+    Pydantic models are written with ``model_dump_json`` and read back with
+    :func:`load_json` (``schema.model_validate_json``). Dicts must be JSON-representable
+    (see :func:`to_jsonable`).
+    """
+    reject_legacy_pickle(path, expected="a .json path")
+    text = obj.model_dump_json(indent=2) if isinstance(obj, BaseModel) else json.dumps(
+        to_jsonable(obj, "json"), indent=2)
+    Path(path).write_text(text, encoding="utf-8")
+
+
+def load_json(path: PathLike, schema: Optional[type[BaseModel]] = None) -> Any:  # noqa: ANN401
+    """Read a JSON file, validating it with ``schema.model_validate_json`` when a schema is given."""
+    reject_legacy_pickle(path, expected="a .json file")
+    text = Path(path).read_text(encoding="utf-8")
+    if schema is not None:
+        return schema.model_validate_json(text)
+    return json.loads(text)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Weights
+# ---------------------------------------------------------------------------------------------------
+def save_state_dict(state_dict: Mapping[str, Any], path: PathLike) -> None:
+    """Save a state dict (or any tensors-and-containers object) with ``torch.save``, tensors on CPU."""
+    reject_legacy_pickle(path, expected="a .pt path")
+
+    def _cpu(value: Any) -> Any:  # noqa: ANN401
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu()
+        if isinstance(value, dict):  # dict and OrderedDict keep their type
+            return type(value)((k, _cpu(v)) for k, v in value.items())
+        if isinstance(value, Mapping):
+            return {k: _cpu(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(_cpu(v) for v in value)
+        return value
+
+    torch.save(_cpu(state_dict), path)
+
+
+def load_state_dict(path: PathLike, map_location: Any = "cpu") -> Any:  # noqa: ANN401
+    """Load a ``torch.save`` file with ``weights_only=True``. There is no unsafe fallback.
+
+    ``weights_only=True`` admits tensors, primitive types and builtin containers (plus optimizer
+    state, OrderedDict, etc.). A file holding a pickled ``nn.Module`` or any other class is rejected
+    without running its code: re-save it as ``module.state_dict()``.
+    """
+    reject_legacy_pickle(path, expected="a .pt file holding a state dict")
+    try:
+        return torch.load(path, map_location=map_location, weights_only=True)
+    except FileNotFoundError:
+        raise
+    except Exception as e:
+        raise ValueError(
+            f"Could not load '{path}' with torch.load(weights_only=True). LeakPro only loads tensors and "
+            f"state dicts; if the file holds a whole model, re-save model.state_dict(). See {MIGRATION_DOC}. "
+            f"Original error: {e}"
+        ) from e
+
+
+# ---------------------------------------------------------------------------------------------------
+# Array caches
+# ---------------------------------------------------------------------------------------------------
+def _as_plain_array(value: Any, where: str) -> np.ndarray:  # noqa: ANN401
+    arr = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
+    if arr.dtype.kind not in _PLAIN_DTYPE_KINDS:
+        raise UnsupportedPopulationError(
+            f"{where}: arrays of dtype {arr.dtype} cannot be stored without pickle")
+    return arr
+
+
+def save_arrays(path: PathLike, **arrays: Any) -> None:  # noqa: ANN401
+    """Save named arrays (NumPy or tensors) to ``path`` as an uncompressed ``.npz``. Object arrays are refused."""
+    reject_legacy_pickle(path, expected="a .npz path")
+    plain = {name: _as_plain_array(value, f"array '{name}'") for name, value in arrays.items()}
+    with open(path, "wb") as f:  # a file handle stops np.savez from appending ".npz" to the name
+        np.savez(f, **plain)
+
+
+def load_arrays(path: PathLike) -> dict[str, np.ndarray]:
+    """Load every array from an ``.npz`` with ``allow_pickle=False``."""
+    reject_legacy_pickle(path, expected="a .npz file")
+    with np.load(path, allow_pickle=False) as npz:
+        return {name: npz[name] for name in npz.files}
+
+
+# ---------------------------------------------------------------------------------------------------
+# Populations
+# ---------------------------------------------------------------------------------------------------
+@dataclass
+class PopulationData:
+    """A population as stored on disk: two arrays plus the dataset's constructor parameters.
+
+    Rebuild the dataset with your handler's class: ``UserDataset(pop.data, pop.targets, **pop.params)``.
+    """
+
+    data: Any
+    targets: Any
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        """Number of samples."""
+        return len(self.targets)
+
+
+class PopulationDataset(torch.utils.data.Dataset):
+    """A ready-to-use dataset over a loaded population, for code paths without a user ``UserDataset``.
+
+    ``data`` and ``targets`` are kept as loaded (``.data``/``.targets``); each stored param becomes an
+    attribute. Items are returned as tensors.
+    """
+
+    def __init__(self, data: Any, targets: Any, **params: Any) -> None:  # noqa: ANN401
+        self.data = data
+        self.targets = targets
+        for key, value in params.items():
+            setattr(self, key, value)
+
+    @classmethod
+    def from_population(cls, population: PopulationData) -> "PopulationDataset":
+        """Wrap a :class:`PopulationData`."""
+        return cls(population.data, population.targets, **population.params)
+
+    def __len__(self) -> int:
+        """Number of samples."""
+        return len(self.targets)
+
+    def __getitem__(self, idx: int) -> tuple:
+        """Return ``(data[idx], targets[idx])`` as tensors."""
+        return torch.as_tensor(self.data[idx]), torch.as_tensor(self.targets[idx])
+
+
+def _ragged_items(value: Any) -> Optional[list]:  # noqa: ANN401
+    """Return the items of ``value`` if it is ragged (object array or list of arrays/strings), else None."""
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return list(value.reshape(-1)) if value.ndim == 1 else None
+    if isinstance(value, (list, tuple)) and value and all(
+            isinstance(v, (np.ndarray, torch.Tensor, str)) for v in value):
+        lengths = {np.shape(v) for v in value if not isinstance(v, str)}
+        has_str = any(isinstance(v, str) for v in value)
+        # Equal-shape arrays are not ragged: stack them like np.asarray would.
+        if not has_str and len(lengths) == 1:
+            return None
+        return list(value)
+    return None
+
+
+def _encode_ragged(name: str, items: list, out: dict[str, np.ndarray]) -> dict:
+    if all(isinstance(v, str) for v in items):
+        encoded = [v.encode("utf-8") for v in items]
+        out[name] = np.frombuffer(b"".join(encoded), dtype=np.uint8).copy()
+        lengths = [len(b) for b in encoded]
+        elements = "str"
+        dtype = "str"
+    elif all(isinstance(v, torch.Tensor) for v in items) or all(isinstance(v, np.ndarray) for v in items):
+        elements = "torch" if isinstance(items[0], torch.Tensor) else "numpy"
+        arrays = [_as_plain_array(v, f"'{name}' element {i}") for i, v in enumerate(items)]
+        if any(a.ndim != 1 for a in arrays):
+            raise UnsupportedPopulationError(
+                f"'{name}': ragged entries must be 1-D arrays or tensors; got shapes "
+                f"{sorted({a.shape for a in arrays})[:3]}. Pad them to one shape or flatten them.")
+        dtypes = {a.dtype for a in arrays}
+        if len(dtypes) != 1:
+            raise UnsupportedPopulationError(f"'{name}': ragged entries have mixed dtypes {sorted(map(str, dtypes))}")
+        if elements == "torch" and items[0].dtype == torch.bfloat16:
+            raise UnsupportedPopulationError(f"'{name}': bfloat16 tensors cannot be stored in .npz; cast to float32")
+        out[name] = np.concatenate(arrays) if arrays else np.empty(0)
+        lengths = [len(a) for a in arrays]
+        dtype = str(out[name].dtype)
+    else:
+        kinds = sorted({type(v).__name__ for v in items})
+        raise UnsupportedPopulationError(
+            f"'{name}': an object array may only hold 1-D arrays, tensors or strings (all of one kind); "
+            f"found {kinds}. Convert the entries to arrays first.")
+    out[name + _OFFSETS_SUFFIX] = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    return {"kind": "numpy", "ragged": True, "elements": elements, "dtype": dtype}
+
+
+def _encode_array(name: str, value: Any, out: dict[str, np.ndarray]) -> dict:  # noqa: ANN401
+    """Store ``value`` under ``name`` in ``out`` and return its header entry."""
+    items = _ragged_items(value)
+    if items is not None:
+        return _encode_ragged(name, items, out)
+    if isinstance(value, (list, tuple)) and value and all(isinstance(v, torch.Tensor) for v in value):
+        value = torch.stack(list(value))  # equal-shape tensors: keep them a tensor
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bfloat16:
+            raise UnsupportedPopulationError(f"'{name}': bfloat16 tensors cannot be stored in .npz; cast to float32")
+        out[name] = _as_plain_array(value, f"'{name}'")
+        return {"kind": "torch", "ragged": False, "dtype": str(out[name].dtype)}
+    if isinstance(value, np.ndarray) or (isinstance(value, (list, tuple)) and not isinstance(value, str)):
+        try:
+            arr = np.asarray(value)
+        except ValueError as e:  # inhomogeneous nested lists
+            raise UnsupportedPopulationError(f"'{name}': cannot convert to an array ({e})") from e
+        if arr.dtype == object:
+            raise UnsupportedPopulationError(
+                f"'{name}': object arrays are only supported as a 1-D array of 1-D arrays, tensors or strings")
+        out[name] = _as_plain_array(arr, f"'{name}'")
+        return {"kind": "numpy", "ragged": False, "dtype": str(arr.dtype)}
+    raise UnsupportedPopulationError(
+        f"'{name}': {type(value).__module__}.{type(value).__qualname__} cannot be stored in a population. "
+        "Store a NumPy array or a tensor (for a pandas DataFrame use .to_numpy(); for a TensorDataset "
+        "store its tensors).")
+
+
+def _decode_array(name: str, meta: dict, npz: Any) -> Any:  # noqa: ANN401
+    arr = npz[name]
+    if meta.get("ragged"):
+        offsets = npz[name + _OFFSETS_SUFFIX]
+        out = np.empty(len(offsets) - 1, dtype=object)
+        elements = meta.get("elements", "numpy")
+        for i in range(len(out)):
+            piece = arr[offsets[i]:offsets[i + 1]]
+            if elements == "str":
+                out[i] = piece.tobytes().decode("utf-8")
+            elif elements == "torch":
+                out[i] = torch.from_numpy(piece.copy())
+            else:
+                out[i] = piece.copy()
+        return out
+    if meta.get("kind") == "torch":
+        return torch.from_numpy(arr)
+    return arr
+
+
+def _split_params(params: Mapping[str, Any]) -> tuple[dict, dict]:
+    """Split dataset params into JSON-able values and array-valued ones."""
+    json_params, array_params = {}, {}
+    for key, value in params.items():
+        if not isinstance(key, str):
+            raise UnsupportedPopulationError(f"param {key!r}: names must be strings")
+        if isinstance(value, (np.ndarray, torch.Tensor)):
+            array_params[key] = value
+            continue
+        try:
+            json_params[key] = to_jsonable(value, f"param '{key}'")
+        except ValueError as e:
+            raise UnsupportedPopulationError(
+                f"{e}. Population params must be arrays, tensors, numbers, strings, lists or dicts. For "
+                "objects such as a fitted scaler, store their arrays (e.g. scaler_mean=scaler.mean_) and "
+                "rebuild the object in your dataset class."
+            ) from e
+    return json_params, array_params
+
+
+def save_population(path: PathLike, data: Any, targets: Any, **params: Any) -> None:  # noqa: ANN401
+    """Save a population as a LeakPro ``.npz`` (see the module docstring for the layout).
+
+    Args:
+    ----
+        path: Destination file; must not be a ``.pkl``/``.pickle``/``.joblib`` path.
+        data: Samples. A NumPy array, a tensor, or a ragged object array / list of 1-D arrays, tensors
+            or strings.
+        targets: Labels, same options as ``data``.
+        **params: Extra constructor arguments of your ``UserDataset`` (what ``return_params()`` returns).
+            Arrays and tensors are stored as arrays; numbers, strings, lists and dicts as JSON.
+
+    Raises:
+    ------
+        UnsupportedPopulationError: if anything cannot be stored without pickle. Nothing is ever
+            pickled as a fallback.
+
+    """
+    reject_legacy_pickle(path, expected="a .npz path")
+    if len(data) != len(targets):
+        raise UnsupportedPopulationError(f"data has {len(data)} samples but targets has {len(targets)}")
+    json_params, array_params = _split_params(params)
+    arrays: dict[str, np.ndarray] = {}
+    header_arrays = {
+        "data": _encode_array("data", data, arrays),
+        "targets": _encode_array("targets", targets, arrays),
+    }
+    for key, value in array_params.items():
+        name = _PARAM_PREFIX + key
+        header_arrays[name] = _encode_array(name, value, arrays)
+    header = {"format_version": POPULATION_FORMAT_VERSION, "arrays": header_arrays, "params": json_params}
+    arrays[POPULATION_HEADER_KEY] = np.array(json.dumps(header))
+    with open(path, "wb") as f:  # a file handle stops np.savez from appending ".npz" to the name
+        np.savez(f, **arrays)
+
+
+def save_population_from_dataset(path: PathLike, dataset: Any) -> None:  # noqa: ANN401
+    """Save a dataset object's ``data``, ``targets`` and ``return_params()`` (if it has one)."""
+    for attr in ("data", "targets"):
+        if not hasattr(dataset, attr):
+            raise UnsupportedPopulationError(
+                f"{type(dataset).__name__} has no '.{attr}' attribute; call save_population(path, data=..., "
+                "targets=..., **params) with explicit arrays instead")
+    params = dataset.return_params() if hasattr(dataset, "return_params") else {}
+    save_population(path, dataset.data, dataset.targets, **params)
+
+
+def _pick_plain(npz: Any, keys: tuple[str, ...]) -> Optional[str]:  # noqa: ANN401
+    return next((k for k in keys if k in npz.files), None)
+
+
+def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN401
+    """Decode an ``.npz`` that carries a LeakPro population header."""
+    header = json.loads(str(npz[POPULATION_HEADER_KEY][()]))
+    version = header.get("format_version")
+    if version != POPULATION_FORMAT_VERSION:
+        raise ValueError(f"'{path}': unsupported population format_version {version!r}")
+    arrays = header["arrays"]
+    data = _decode_array("data", arrays["data"], npz)
+    targets = _decode_array("targets", arrays["targets"], npz)
+    params = dict(header.get("params", {}))
+    for name, meta in arrays.items():
+        if name.startswith(_PARAM_PREFIX):
+            params[name[len(_PARAM_PREFIX):]] = _decode_array(name, meta, npz)
+    return PopulationData(data=data, targets=targets, params=params)
+
+
+def load_population(path: PathLike) -> PopulationData:
+    """Load a population written by :func:`save_population`, or a plain data/targets ``.npz``.
+
+    Always uses ``np.load(..., allow_pickle=False)``. Old ``.pkl`` populations are refused with a
+    :class:`LegacyPickleFormatError` pointing at the migration instructions.
+    """
+    reject_legacy_pickle(path, expected="a LeakPro population .npz")
+    try:
+        npz_file = np.load(path, allow_pickle=False)
+    except FileNotFoundError:
+        raise
+    except (ValueError, OSError, EOFError, zipfile.BadZipFile) as e:
+        raise ValueError(f"Could not read population '{path}' as an .npz without pickle: {e}") from e
+    if not isinstance(npz_file, np.lib.npyio.NpzFile):
+        raise ValueError(f"'{path}' is a single .npy array, not an .npz population with data and targets")
+    with npz_file as npz:
+        try:
+            if POPULATION_HEADER_KEY in npz.files:
+                return _decode_population(path, npz)
+
+            data_key = _pick_plain(npz, DATA_KEYS)
+            target_key = _pick_plain(npz, TARGET_KEYS)
+            if data_key is None or target_key is None:
+                raise ValueError(
+                    f"'{path}' has no LeakPro header and no data/target arrays (looked for {DATA_KEYS} and "
+                    f"{TARGET_KEYS}; file has {list(npz.files)})")
+            data, targets = npz[data_key], npz[target_key]
+        except ValueError as e:
+            if "allow_pickle" in str(e) or "Object arrays" in str(e):
+                raise ValueError(f"'{path}' contains pickled object arrays, which LeakPro does not load") from e
+            raise
+    if data.ndim == 0 or targets.ndim == 0:
+        raise ValueError(f"'{path}': data and targets must be arrays, not scalars")
+    if len(data) != len(targets):
+        raise ValueError(f"'{path}': data has {len(data)} rows but targets has {len(targets)}")
+    return PopulationData(data=data, targets=targets, params={})
