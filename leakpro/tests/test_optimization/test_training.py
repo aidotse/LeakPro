@@ -4,8 +4,8 @@
 #
 """Tests for PETRecipe and the shared DP-SGD training path (CPU, tiny models)."""
 
+import copy
 import io
-import pickle
 import typing
 
 import numpy as np
@@ -309,23 +309,31 @@ class TestOpacusCompatibility:
         assert type(stock) is training._OpacusBasicBlock  # stock block patched
 
     @pytest.mark.parametrize("block", ["basic", "bottleneck"])
-    def test_patched_resnet_still_pickles(self, block):
+    def test_patched_resnet_still_copies_and_round_trips(self, block):
         # The patch used to bind a nested function as an instance forward; such a
-        # model failed to unpickle ("'BasicBlock' object has no attribute
-        # 'basic_forward'"), breaking whole-model checkpoints and spawned workers.
+        # model could not be copied ("'BasicBlock' object has no attribute
+        # 'basic_forward'"), which broke deepcopy-based clones (e.g. Opacus's
+        # ModuleValidator.fix, distillation checkpoints) and spawned workers.
+        # LeakPro persists models only as state dicts loaded with weights_only=True,
+        # so that round trip must reproduce the patched model's outputs too.
         torchvision = pytest.importorskip("torchvision")
-        model = (torchvision.models.resnet18(num_classes=3) if block == "basic"
-                 else nn.Sequential(torchvision.models.resnet.Bottleneck(16, 4)))
-        fixed = make_opacus_compatible(model).eval()
+
+        def build():
+            model = (torchvision.models.resnet18(num_classes=3) if block == "basic"
+                     else nn.Sequential(torchvision.models.resnet.Bottleneck(16, 4)))
+            return make_opacus_compatible(model).eval()
+
+        fixed = build()
         x = torch.randn(2, 3 if block == "basic" else 16, 32, 32)
 
-        restored = pickle.loads(pickle.dumps(fixed))
+        copied = copy.deepcopy(fixed)
         buffer = io.BytesIO()
-        torch.save(fixed, buffer)
+        torch.save(fixed.state_dict(), buffer)
         buffer.seek(0)
-        loaded = torch.load(buffer, weights_only=False)
-        for copy in (restored, loaded):
-            assert torch.equal(copy(x), fixed(x))
+        reloaded = build()
+        reloaded.load_state_dict(torch.load(buffer, weights_only=True))
+        for clone in (copied, reloaded):
+            assert torch.equal(clone(x), fixed(x))
 
     def test_compatible_model_is_returned_unchanged(self):
         model = nn.Sequential(nn.Linear(8, 16), nn.GroupNorm(4, 16))

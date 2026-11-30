@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "v1"
 
@@ -26,6 +27,15 @@ def cases(kind: str) -> list[str]:
     return sorted(c for c, meta in manifest()["cases"].items() if meta["kind"] == kind)
 
 
+#: The stock torch.nn classes the recorded cases pickle their models with. Admitting exactly these keeps
+#: the load ``weights_only=True``: they are rebuilt from tensors and plain attributes, and anything else
+#: in a fixture file is rejected.
+FIXTURE_MODULE_CLASSES = (
+    nn.AdaptiveAvgPool2d, nn.BatchNorm2d, nn.Conv2d, nn.Flatten, nn.Linear, nn.ReLU, nn.Sequential,
+)
+
+
 def load(case: str) -> dict[str, Any]:
-    """Load one case. weights_only=False is required for the pickled nn.Module; the files are repo-owned."""
-    return torch.load(FIXTURE_DIR / manifest()["cases"][case]["file"], weights_only=False)
+    """Load one case with ``weights_only=True``, admitting only :data:`FIXTURE_MODULE_CLASSES`."""
+    with torch.serialization.safe_globals(list(FIXTURE_MODULE_CLASSES)):
+        return torch.load(FIXTURE_DIR / manifest()["cases"][case]["file"], weights_only=True)
