@@ -10,7 +10,9 @@ from leakpro.attacks.utils.extraction.generation import (
     _apply_repetition_penalty,
     _apply_top_k,
     _apply_top_p,
-    batch_seed,
+    rng_state,
+    set_global_seed,
+    set_rng_state,
     generate_tokens,
     left_pad,
 )
@@ -75,9 +77,17 @@ def test_generation_stops_at_eos_unless_min_new_tokens() -> None:
     assert EOS not in forced[:300]
 
 
-def test_batch_seed_is_stable_and_distinct() -> None:
-    assert batch_seed(42, 0, 3) == batch_seed(42, 0, 3)
-    assert len({batch_seed(42, s, b) for s in range(3) for b in range(50)}) == 150
+def test_rng_state_round_trip_continues_the_same_stream() -> None:
+    import random
+
+    import numpy as np
+
+    set_global_seed(7)
+    state = rng_state()
+    draws = (random.random(), float(np.random.rand()), torch.rand(1).item())
+    set_global_seed(99)
+    set_rng_state(state)
+    assert (random.random(), float(np.random.rand()), torch.rand(1).item()) == draws
 
 
 def test_conditional_rows_are_cut_to_max_tokens_in_total() -> None:
@@ -113,3 +123,12 @@ def test_hf_backend_matches_torch_backend() -> None:
         hf = generate_tokens(model, [[1]] * 3, settings, 0, None, 7, CPU, "hf")
         tc = generate_tokens(model, [[1]] * 3, settings, 0, None, 7, CPU, "torch")
         assert hf == tc
+
+
+def test_sampling_has_no_top_k_filter_by_default() -> None:
+    # transformers 5 has no default top-k, so generate() without top_k samples from the full nucleus
+    from leakpro.attacks.extraction_attacks.memorization_extraction import ExpansionConfig
+
+    assert SamplingSettings(max_new_tokens=1).top_k is None
+    assert GenStrategyConfig(type="baseline").top_k is None
+    assert ExpansionConfig().top_k is None

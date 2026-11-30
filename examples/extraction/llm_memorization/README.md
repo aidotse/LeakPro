@@ -13,9 +13,9 @@ lowercasing and collapsing whitespace) in a reference corpus, as a substring of 
 | Phase | Access | What it does | Config key |
 |---|---|---|---|
 | 1. Initial extraction | black box | BOS-only sampling, temperature-decay sampling and greedy continuation of corpus prefixes; rank by zlib and lowercase membership scores; verify the top 5% per strategy → **S0** | `initial` |
-| 2. Expansion | black box | re-prompt with 30-50 token anchors cut from S0, 150 samples per anchor; verify; keep sequences with windows S0 did not have → **S1-novel** | `expansion` |
+| 2. Expansion | black box | re-prompt with 30-50 token prefixes of anchors cut from S0 at their first verified window, 150 samples per anchor; verify; keep sequences with windows S0 did not have → **S1-novel** | `expansion` |
 | 3. Fine-tuning *(optional)* | weights | LoRA continual pre-training on S0 ∪ S1-novel | `finetune` |
-| 4. Re-extraction *(optional)* | weights | Phase 1 again on the tuned model; drop generations whose generated text shares a 30-token window with the fine-tuning data, before filtering → **S_new** | `finetune` |
+| 4. Re-extraction *(optional)* | weights | Phase 1 again on the tuned model; drop generations whose generated text shares a 30-token window with the fine-tuning data, before filtering (or, with `overlap_removal: span`, cut only the shared spans) → **S_new** | `finetune` |
 
 Phases 1-2 are the base attack: cheap, and possible against any model you can sample from. They
 always run (Phase 2 needs an `attacker_verifier`; `expansion: null` limits the run to Phase 1).
@@ -35,14 +35,11 @@ Every phase follows the thesis pipeline step by step. The differences:
 
 | | Here | Thesis |
 |---|---|---|
-| Fine-tuning | LoRA on the unquantized model (dtype from the hardware), AdamW in a PyTorch loop | QLoRA (4-bit base model), 8-bit paged AdamW, fp16 |
-| Adapter used in Phase 4 | the one at the end of training | a chosen training checkpoint |
-| Seeds | one per generation batch (resumable); same procedure, different samples | one per script |
-| Reported in addition | unique passages next to the sequence counts; Phase 4 seed checks (see Output) | – |
+| Fine-tuning | LoRA on the unquantized model (dtype from the hardware), fp32 AdamW in a PyTorch loop that follows HuggingFace's `Trainer`; an adapter is saved after every epoch and Phase 4 uses `checkpoint_epoch` (default: the last) | QLoRA (4-bit base model), 8-bit paged AdamW, fp16, TRL's `SFTTrainer`; a checkpoint after every epoch, Phase 4 uses a chosen one |
 
 Phase 2 novelty compares window strings with S0's exhaustive window set, as the thesis does. Window
 strings depend on where the window grid falls, so S0 text shifted by a word (for example after a
-prefix cut inside a word, which the space join splits) also counts as novel. Compared with Carlini et al., sampling uses `top_k=50` and `top_p=0.95` (they use
+prefix cut inside a word, which the space join splits) also counts as novel. Compared with Carlini et al., sampling uses `top_p=0.95` without a top-k filter (they use
 top-n 40 without a nucleus filter) and prefixes are continued greedily (they sample).
 
 The **attacker verifier** (`attacker_verifier`) is a public corpus the attacker believes resembles the
@@ -195,14 +192,14 @@ The counts per phase are also printed at the end of every step (and kept in `run
 
 Results go to `<output_dir>/results/<attack id>/`:
 
-- `result.json`: counts per phase and strategy (generated, kept, selected, verified, unique, rate,
-  and per phase `anchors`, `novel`, `novel_unique`, `overlap_removed` or `finetune_corpus`). With
-  Phases 3-4, two checks of whether S_new comes from the fine-tuning (reported only):
-  `in_phase1_text` / `in_phase1_window` count the S_new sequences that Phase 1 already
-  generated (same text, or a verified window inside a Phase 1 generation), and `finetuned_control`
-  is an adapter-off control: Phase 1's generations, which Phase 4 would reproduce with the adapter
-  disabled (same seeds), put through Phase 4's overlap removal, selection and verification;
-- `extracted.jsonl`: one record per extracted sequence with its text and matched windows.
+- `result.json`: counts per phase and strategy (generated, kept, selected, verified, rate, and per
+  phase `anchors`, `novel`, `extends_beyond_prefix` / `within_prefix` (S1 sequences with a verified
+  window outside / only inside their prompt), `overlap_removed` (with `overlap_removal: span` also
+  `overlap_modified`, `overlap_spans_removed`) or `finetune_corpus`);
+- `extracted.jsonl`: one record per extracted sequence with its text and matched windows. After
+  Phase 2, S0 and S1 records also hold `num_matched_windows` and `verified_token_coverage` (share of
+  the words inside verified windows) from the exhaustive verification, and S1 records
+  `extends_beyond_prefix`.
 
 Intermediate stages are cached in `<output_dir>/artifacts`. Running the same command again resumes an
 interrupted run; changing a setting recomputes only the stages after it. Only the latest copy of each
@@ -211,12 +208,18 @@ is complete (until then the old copy stays), so going back to an earlier setting
 
 ## Implementation notes
 
-- Each generation batch has its own seed, derived from `random_seed`, so runs reproduce exactly and
-  an interrupted run resumes with the same samples.
-- Phase 2 anchors are cut from the generated text (original casing) at the first verified window.
-- Phase 3 trains LoRA with a plain PyTorch loop (AdamW; the learning rate warms up linearly over
-  `warmup_steps`, default 10 optimizer steps, then stays constant). The base model is
-  not quantized, and the trainable LoRA weights are float32.
+- Seeds as in the reference scripts: every generation run (each Phase 1 and Phase 4 strategy, and
+  Phase 2) seeds the global RNGs once with `random_seed` and its batches continue the same random
+  stream; Phase 3 seeds before the LoRA weights are created and shuffles epoch `e` with seed
+  `random_seed + e`. The random state is saved after every batch, so an interrupted run resumes
+  with the same samples.
+- Phase 2 anchors start at the first verified window. That window is normalized, so it is usually
+  found only in the lowercased, whitespace-collapsed generation, and the anchor is then the window
+  itself in lowercase.
+- Phase 3 trains LoRA with a plain PyTorch loop that follows HuggingFace's `Trainer`: AdamW without
+  weight decay at a constant learning rate, gradient accumulation within each epoch, the loss of an
+  accumulation group averaged over its tokens, gradients clipped at 1.0, texts up to 1,024 tokens.
+  The base model is not quantized, and the trainable LoRA weights are float32.
 - **Hardware.** The same code runs on NVIDIA GPUs (CUDA) and Intel Gaudi (HPU), and on CPU for
   small tests. LeakPro picks the device (Gaudi, then CUDA, then CPU; set `LEAKPRO_DEVICE=cuda`,
   `hpu` or `cpu` to choose) and the model's dtype follows it, the same in every phase: bfloat16 on

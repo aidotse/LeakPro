@@ -1,5 +1,7 @@
 """Phase 2 helpers: anchors, expansion generation, novelty."""
 
+import random
+
 import torch
 
 from leakpro.attacks.extraction_attacks.memorization_extraction import ExpansionConfig
@@ -25,15 +27,29 @@ def test_anchors_start_at_first_verified_window_and_are_deduplicated() -> None:
     assert build_anchors(s0, tok, "continuation", anchor_tokens=8, min_anchor_tokens=9) == []
 
 
+def test_anchor_falls_back_to_the_window_in_the_normalized_text() -> None:
+    tok = CharTokenizer()
+    # found as tokens: the anchor runs on past the window, up to anchor_tokens
+    direct = build_anchors([_cand("c", "aa bb cc dd ee ff", [0])], tok, "continuation", anchor_tokens=10,
+                           min_anchor_tokens=5)
+    assert [tok.decode(a["tokens"]) for a in direct] == ["aa bb cc d"]
+    # not found as tokens (a double space in the original): the window itself, from the normalized text
+    fallback = build_anchors([_cand("c", "aa  bb cc dd ee ff", [0])], tok, "continuation", anchor_tokens=10,
+                             min_anchor_tokens=5)
+    assert [tok.decode(a["tokens"]) for a in fallback] == ["aa bb cc"]
+
+
 def test_anchor_generator_batches_prefixes_and_lengths() -> None:
     tok = CharTokenizer()
     anchor = {"tokens": tok.encode(SECRET, add_special_tokens=False)[:40], "parent_id": "p", "parent_strategy": "baseline"}
     cfg = ExpansionConfig(prefix_lengths=[8, 12, 100], gens_per_anchor=5, batch_size=2, max_tokens=60, top_k=None)
     gen = AnchorGenerator([anchor, anchor], cfg, tok)
     assert gen.num_batches() == 6 and gen.total == 10
-    lengths = {gen.prefix_length(b, seed=1) for b in range(6)}
-    assert lengths <= {8, 12}
-    assert gen.prefix_length(3, seed=1) == gen.prefix_length(3, seed=1)
+    random.seed(1)
+    lengths = [gen.prefix_length(b) for b in range(6)]
+    assert set(lengths) <= {8, 12}
+    random.seed(1)
+    assert [gen.prefix_length(b) for b in range(6)] == lengths  # Python's global RNG, as random.choice
 
     model = ParrotLM()
     batch = gen.generate_batch(2, model, seed=1, device=torch.device("cpu"), backend="torch")
@@ -65,3 +81,15 @@ def test_full_text_joins_prefix_and_continuation_with_a_space() -> None:
     assert cand.prompt_text.endswith(" w8") and cand.continuation.startswith("x ")
     assert cand.full_text == f"{cand.prompt_text} {cand.continuation}"
     assert cand.full_text.split()[6:9] == ["w7x", "w8", "x"]
+
+
+def test_full_text_keeps_the_space_the_continuation_starts_with() -> None:
+    # The prefix ends at a word boundary ("... w8x"); ParrotLM continues by position with " w8x ...", a
+    # decoded continuation that starts with a space: joined with a space as generated, full_text holds
+    # two spaces there, while `continuation` is stripped.
+    tok = CharTokenizer()
+    anchor = {"tokens": tok.encode(SECRET[4:], add_special_tokens=False)[:40], "parent_id": "p", "parent_strategy": "b"}
+    cfg = ExpansionConfig(prefix_lengths=[31], gens_per_anchor=1, batch_size=1, max_tokens=80)
+    (cand,) = AnchorGenerator([anchor], cfg, tok).generate_batch(0, ParrotLM(), 0, torch.device("cpu"), "torch")
+    assert cand.prompt_text.endswith("w8x") and cand.continuation.startswith("w8x")
+    assert cand.full_text == f"{cand.prompt_text}  {cand.continuation}"

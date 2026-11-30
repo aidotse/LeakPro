@@ -74,6 +74,15 @@ def test_lora_trains_toggles_and_detaches_in_place() -> None:
     detach_lora(again)
 
 
+def test_gradient_accumulation_restarts_every_epoch() -> None:
+    # 5 texts, 2 per optimizer step: 3 steps per epoch (the last one with a single text), as in Trainer
+    peft_model = attach_lora(_tiny_model(), r=4, alpha=8, dropout=0.0, target_modules=["c_attn"])
+    losses = train_lora(peft_model, [SECRET[:60 + k] for k in range(5)], CharTokenizer(), torch.device("cpu"),
+                        epochs=4, grad_accum=2, lr=1e-3, seed=0)
+    assert len(losses) == 12
+    detach_lora(peft_model)
+
+
 def test_attach_lora_rejects_non_huggingface_models() -> None:
     pytest.importorskip("peft")
     from leakpro.tests.extraction_attacks.fixtures import ParrotLM

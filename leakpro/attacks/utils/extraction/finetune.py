@@ -18,19 +18,21 @@ Phase 4:
 * :class:`TokenWindowIndex`: every ``window``-token window of the fine-tuning corpus (normalized
   text, tokenized without special tokens). A Phase 4 generation sharing any window with it is
   dropped before filtering, since reproducing fine-tuning data is not evidence of memorization.
+  :meth:`TokenWindowIndex.remove_spans` is the span-level alternative: it cuts only the overlapping
+  spans and keeps the rest of the generation when at least ``min_words`` words remain.
 
 ``peft`` is imported only when LoRA is used.
 """
 
 import contextlib
 import math
-from typing import Any, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
 from torch import nn
 
-from leakpro.attacks.utils.extraction.generation import TokenizerLike, pad_id_of
+from leakpro.attacks.utils.extraction.generation import TokenizerLike, pad_id_of, set_global_seed
 from leakpro.attacks.utils.extraction.progress import Progress
 from leakpro.attacks.utils.extraction.records import normalize
 from leakpro.signals.token_evidence import CausalLMCollate
@@ -135,17 +137,28 @@ def train_lora(
     batch_size: int = 1,
     grad_accum: int = 8,
     lr: float = 1e-4,
-    warmup_steps: int = 0,
-    max_length: int = 256,
+    max_length: int = 1024,
+    max_grad_norm: float = 1.0,
     seed: int = 42,
     progress_label: Optional[str] = None,
+    on_epoch_end: Optional[Callable[[int], None]] = None,
 ) -> List[float]:
     """Continual pre-training of the adapter on ``texts``; returns the loss of every optimizer step.
 
-    Each text is encoded with the tokenizer's special tokens plus EOS, truncated to ``max_length``,
-    right-padded within a batch, and trained with the causal LM loss on every non-pad token. AdamW at
-    a constant learning rate after an optional linear warm-up; gradients are accumulated over
-    ``grad_accum`` batches.
+    The steps of HuggingFace's ``Trainer`` (as used through TRL's ``SFTTrainer``) in a plain loop:
+
+    * each text is encoded with the tokenizer's special tokens plus EOS and truncated to ``max_length``;
+      a batch is right-padded and trained with the causal LM loss on every non-pad token;
+    * the global RNGs are seeded with ``seed`` (dropout); epoch ``e`` (0-based) is shuffled by
+      ``torch.randperm`` with a generator seeded ``seed + e`` (accelerate's seedable sampler) and cut
+      into groups of ``grad_accum`` batches (the last group of an epoch may be shorter); each group is
+      one optimizer step;
+    * the loss of a group is the summed token loss divided by the number of label tokens in the group,
+      as ``Trainer`` does for models that accept ``num_items_in_batch``;
+    * gradients are clipped to norm ``max_grad_norm``; AdamW without weight decay at a constant
+      learning rate.
+
+    ``on_epoch_end(epoch)`` (1-based) is called after every epoch, e.g. to save a checkpoint.
 
     On an fp16 base model the loss is scaled dynamically (as in fp16 mixed-precision training):
     steps with inf/NaN gradients are skipped and the scale is halved. Raises if the
@@ -155,48 +168,44 @@ def train_lora(
     encoded = _encode_with_eos(texts, tok, max_length)
     params = [p for p in peft_model.parameters() if p.requires_grad]
     scaler = _LossScaler(enabled=any(p.dtype == torch.float16 for p in peft_model.parameters()))
-    optimizer = torch.optim.AdamW(params, lr=lr)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lambda step: min(1.0, (step + 1) / warmup_steps) if warmup_steps else 1.0)
-    generator = torch.Generator().manual_seed(seed)
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
+    set_global_seed(seed)
+    batches_per_epoch = math.ceil(len(encoded) / batch_size)
     progress = None
     if progress_label is not None:
-        progress = Progress(progress_label, epochs * math.ceil(len(encoded) / batch_size), "batch")
+        progress = Progress(progress_label, epochs * batches_per_epoch, "batch")
     losses: List[float] = []
     peft_model.train()
-    micro = 0
-    running = 0.0
     for epoch in range(epochs):
-        order = torch.randperm(len(encoded), generator=generator).tolist()
-        for start in range(0, len(order), batch_size):
-            batch = [encoded[i] for i in order[start:start + batch_size]]
-            input_ids, attention_mask = collate([(ids, ids) for ids in batch])
-            input_ids, attention_mask = input_ids.to(device), attention_mask.to(device)
-            labels = input_ids.masked_fill(attention_mask == 0, -100)
-            loss = peft_model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
-            (loss * (scaler.scale / grad_accum)).backward()
-            running += loss.item() / grad_accum
-            micro += 1
-            if progress is not None:
-                progress.update()
-            if micro % grad_accum == 0:
-                if scaler.step(optimizer, params):
-                    scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                losses.append(running)
-                running = 0.0
+        order = torch.randperm(len(encoded), generator=torch.Generator().manual_seed(seed + epoch)).tolist()
+        batches = [[encoded[i] for i in order[start:start + batch_size]] for start in range(0, len(order), batch_size)]
+        for group_start in range(0, len(batches), grad_accum):
+            group = [collate([(ids, ids) for ids in batch]) for batch in batches[group_start:group_start + grad_accum]]
+            # label tokens in the group, counted before the shift (Trainer's num_items_in_batch)
+            num_items = sum(int(mask.sum()) for _, mask in group)
+            running = 0.0
+            for input_ids, attention_mask in group:
+                input_ids, attention_mask = input_ids.to(device), attention_mask.to(device)
+                labels = input_ids.masked_fill(attention_mask == 0, -100)
+                predicted = int((labels[:, 1:] != -100).sum())
+                loss = peft_model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss
+                loss = loss * predicted / num_items  # mean over this batch -> sum over the group / num_items
+                (loss * scaler.scale).backward()
+                running += loss.item()
+                if progress is not None:
+                    progress.update()
+            scaler.step(optimizer, params, max_grad_norm)
+            optimizer.zero_grad(set_to_none=True)
+            losses.append(running)
         logger.info(f"LoRA epoch {epoch + 1}/{epochs}: last loss {losses[-1] if losses else float('nan'):.4f}")
-    if micro % grad_accum:
-        scaler.step(optimizer, params)
-        optimizer.zero_grad(set_to_none=True)
-        losses.append(running * grad_accum / (micro % grad_accum))
+        if on_epoch_end is not None:
+            on_epoch_end(epoch + 1)
     peft_model.eval()
     if scaler.skipped:
         logger.info(f"LoRA: skipped {scaler.skipped} optimizer steps with inf/NaN gradients (fp16 loss scaling)")
     if not all(torch.isfinite(p).all() for p in params):
         raise RuntimeError("LoRA training produced inf/NaN adapter weights")
     return losses
-
 
 
 def _encode_with_eos(texts: Sequence[str], tok: TokenizerLike, max_length: int) -> List[List[int]]:
@@ -226,9 +235,14 @@ class _LossScaler:
         self.clean_steps = 0
         self.skipped = 0
 
-    def step(self, optimizer: torch.optim.Optimizer, params: Sequence[torch.Tensor]) -> bool:
-        """Unscale the gradients and step; returns False (step skipped) when a gradient is inf/NaN."""
+    def step(self, optimizer: torch.optim.Optimizer, params: Sequence[torch.Tensor], max_grad_norm: float = 0.0) -> bool:
+        """Unscale the gradients, clip them to ``max_grad_norm`` (0: no clipping) and step.
+
+        Returns False (step skipped) when a gradient is inf/NaN.
+        """
         if not self.enabled:
+            if max_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
             optimizer.step()
             return True
         grads = [p.grad for p in params if p.grad is not None]
@@ -239,6 +253,8 @@ class _LossScaler:
             return False
         for g in grads:
             g.div_(self.scale)
+        if max_grad_norm > 0:
+            torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
         optimizer.step()
         self.clean_steps += 1
         if self.clean_steps % self.growth_interval == 0:
@@ -270,3 +286,28 @@ class TokenWindowIndex:
         """Whether ``text`` shares any window with the indexed texts."""
         ids = self.tok.encode(normalize(text), add_special_tokens=False)
         return any(tuple(ids[i:i + self.window]) in self.windows for i in range(len(ids) - self.window + 1))
+
+    def remove_spans(self: Self, text: str, min_words: int = 20) -> Tuple[Optional[str], int]:
+        """Span-level variant: cut every token span of ``text`` that lies in a shared window.
+
+        The overlapping windows are merged into spans and deleted from the normalized text; the rest
+        is decoded. Returns ``(text, spans removed)``: ``text`` unchanged when nothing overlaps, the
+        normalized remainder otherwise, or None when the remainder has fewer than ``min_words`` words.
+        """
+        ids = self.tok.encode(normalize(text), add_special_tokens=False)
+        spans: List[List[int]] = []
+        for i in range(len(ids) - self.window + 1):
+            if tuple(ids[i:i + self.window]) in self.windows:
+                if spans and i <= spans[-1][1]:
+                    spans[-1][1] = i + self.window
+                else:
+                    spans.append([i, i + self.window])
+        if not spans:
+            return text, 0
+        kept, current = [], 0
+        for start, end in spans:
+            kept.extend(ids[current:start])
+            current = end
+        kept.extend(ids[current:])
+        remainder = self.tok.decode(kept, skip_special_tokens=True)
+        return (remainder if len(remainder.split()) >= min_words else None), len(spans)

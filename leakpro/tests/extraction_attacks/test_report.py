@@ -17,7 +17,7 @@ from leakpro.reporting.report_handler import ReportHandler
 from leakpro.tests.extraction_attacks import fixtures
 from leakpro.tests.extraction_attacks.fixtures import SECRET, ExtractionInputHandler
 
-ROW = {"generated": 10, "kept": 9, "selected": 2, "verified": 1, "unique": None, "extraction_rate": 0.1}
+ROW = {"generated": 10, "kept": 9, "selected": 2, "verified": 1, "extraction_rate": 0.1}
 
 
 def _result(rid: str = "abc_123") -> ExtractionResult:
@@ -92,7 +92,7 @@ def test_run_audit_with_pdf(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(config))
     LeakPro(ExtractionInputHandler, str(path)).run_audit(create_pdf=True)
     tex = (tmp_path / "out" / "results" / "LeakPro_output.tex").read_text()
-    assert "\\section{Training-data extraction}" in tex and "baseline & 2 & 1 & 1 & 1 & 1 & 50.00\\%" in tex
+    assert "\\section{Training-data extraction}" in tex and "baseline & 2 & 1 & 1 & 1 & 50.00\\%" in tex
 
 
 @pytest.mark.skipif(shutil.which("pdflatex") is None, reason="needs pdflatex (installed in CI)")

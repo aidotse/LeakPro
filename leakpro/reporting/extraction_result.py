@@ -31,14 +31,13 @@ _PHASE_TITLES = {
     "initial": "Phase 1: initial extraction",
     "expansion": "Phase 2: expansion",
     "finetuned": "Phase 4: re-extraction after fine-tuning",
-    "finetuned_control": "Phase 4 control: Phase 1's generations (adapter off), same overlap removal and selection",
 }
 # (metric key, column header); a column appears only when some row of the phase has a value for it.
 _COLUMNS = [
-    ("anchors", "Anchors"), ("generated", "Generated"), ("overlap_removed", "Overlap removed"), ("kept", "Kept"),
-    ("selected", "Selected"), ("verified", "Verified"), ("unique", "Unique"), ("extraction_rate", "Rate"),
-    ("novel", "Novel"), ("novel_unique", "Novel unique"),
-    ("in_phase1_text", "Same text in Phase 1"), ("in_phase1_window", "Window in Phase 1"),
+    ("anchors", "Anchors"), ("generated", "Generated"), ("overlap_removed", "Overlap removed"),
+    ("overlap_modified", "Overlap cut"), ("overlap_spans_removed", "Spans cut"), ("kept", "Kept"),
+    ("selected", "Selected"), ("verified", "Verified"), ("extraction_rate", "Rate"), ("novel", "Novel"),
+    ("extends_beyond_prefix", "Beyond prefix"), ("within_prefix", "Within prefix"),
 ]
 
 
@@ -135,14 +134,14 @@ class ExtractionResult(AuditResult):
         for phase, by_strategy in self.metrics.items():
             lines.append(f"{phase}:")
             for strategy, m in by_strategy.items():
-                verified, unique = m.get("verified"), m.get("unique")
-                rate = m.get("extraction_rate")
-                extras = "".join(f"  {k} {m[k]}" for k in ("overlap_removed", "anchors", "novel", "novel_unique",
-                                                           "in_phase1_text", "in_phase1_window", "finetune_corpus")
+                verified, rate = m.get("verified"), m.get("extraction_rate")
+                extras = "".join(f"  {k} {m[k]}" for k in ("overlap_removed", "overlap_modified", "overlap_spans_removed",
+                                                           "anchors", "novel", "extends_beyond_prefix", "within_prefix",
+                                                           "finetune_corpus")
                                  if k in m)
                 lines.append(
                     f"  {strategy:<12} generated {m['generated']:>6}  kept {m['kept']:>6}  selected {m['selected']:>5}  "
-                    f"verified {'-' if verified is None else verified:>5}  unique {'-' if unique is None else unique:>5}  "
+                    f"verified {'-' if verified is None else verified:>5}  "
                     f"rate {'-' if rate is None else f'{100 * rate:.2f}%'}{extras}"
                 )
         return "\n".join(lines)

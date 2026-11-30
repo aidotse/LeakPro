@@ -74,10 +74,10 @@ def test_expansion_of_s0_text_on_a_shifted_grid_is_novel(tmp_path: Path) -> None
     exp = result.metrics["expansion"]["expansion"]
     assert exp["anchors"] == 1 and exp["generated"] == 4
     assert exp["verified"] == exp["selected"] >= 1
-    assert exp["unique"] == 1
     # Every verified window is S0 text on a grid shifted by one word, so every window string is new:
     # novel under the thesis test, which compares window strings.
-    assert exp["novel"] == exp["verified"] and exp["novel_unique"] == 1
+    assert exp["novel"] == exp["verified"]
+    assert exp["extends_beyond_prefix"] + exp["within_prefix"] == exp["verified"]
 
 
 def test_expansion_reaching_past_s0_is_novel(tmp_path: Path) -> None:
@@ -88,8 +88,8 @@ def test_expansion_reaching_past_s0_is_novel(tmp_path: Path) -> None:
     exp = result.metrics["expansion"]["expansion"]
     assert exp["verified"] == exp["selected"] >= 1
     assert exp["novel"] == exp["verified"]
-    assert exp["novel_unique"] == exp["unique"] == 1  # the same continuation sampled several times
     assert result.metrics["expansion"]["total"]["novel"] == exp["novel"]
+    assert exp["extends_beyond_prefix"] == exp["verified"] and exp["within_prefix"] == 0
 
     records = [r for r in result.extracted if r["phase"] == "expansion"]
     assert len(records) == exp["verified"]
@@ -100,9 +100,14 @@ def test_expansion_reaching_past_s0_is_novel(tmp_path: Path) -> None:
     # verify, so the first verified one starts at w10x
     windows = [m["window"] for m in record["attacker_matches"]]
     assert len(windows) > 1 and windows[0].startswith("w10x w11x")
-    # Phase 1's record keeps its first-match result
+    # reported only: the verified windows reach past the prompt, and cover part of the words
+    assert record["meta"]["extends_beyond_prefix"] is True
+    assert record["meta"]["num_matched_windows"] == len(windows)
+    assert 0 < record["meta"]["verified_token_coverage"] < 1
+    # Phase 1's record keeps its first-match result, plus the counts of S0's exhaustive verification
     initial = next(r for r in result.extracted if r["phase"] == "initial")
     assert len(initial["attacker_matches"]) == 1
+    assert initial["meta"]["num_matched_windows"] >= 1 and initial["meta"]["verified_token_coverage"] > 0
 
 
 def test_reverifying_s0_with_the_same_anchors_reuses_phase2_generations(
@@ -210,22 +215,70 @@ def test_finetune_and_reextract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert again.metrics == result.metrics
 
 
-def test_seed_checks_report_phase1_overlap_and_an_adapter_off_control(tmp_path: Path) -> None:
+def test_an_adapter_is_saved_every_epoch_and_phase4_uses_the_chosen_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pytest.importorskip("peft")
     _run(_config(tmp_path, "TinyGPT2LM", _finetune_attack(tmp_path, attacker=False), name="gen.yaml"))
     _corpus_from_cached_generations(tmp_path)
     attack = _finetune_attack(tmp_path)
-    # LoRA's B matrices start at zero, so an adapter trained at lr 1e-12 leaves the model unchanged:
-    # Phase 4 then regenerates Phase 1's pool with the same seeds, which is exactly what the control uses.
-    attack["finetune"]["lr"] = 1e-12
-    result, _ = _run(_config(tmp_path, "TinyGPT2LM", attack))
-    ft, control = result.metrics["finetuned"], result.metrics["finetuned_control"]
-    for key in ("generated", "overlap_removed", "kept", "selected", "verified", "unique"):
-        assert control["total"][key] == ft["total"][key], key
-    # every S_new sequence is a Phase 1 generation here
-    assert ft["total"]["in_phase1_text"] == ft["total"]["in_phase1_window"] == ft["total"]["verified"]
-    assert list(result.metrics) == ["initial", "finetuned", "finetuned_control"]
-    assert not [r for r in result.extracted if r["phase"] == "finetuned_control"]  # reported, not extracted
+    attack["finetune"]["epochs"] = 2
+    _run(_config(tmp_path, "TinyGPT2LM", attack))
+    (stage,) = (tmp_path / "out" / "artifacts").glob("finetune-*")
+    assert sorted(p.name for p in stage.glob("adapter_epoch_*.pt")) == ["adapter_epoch_1.pt", "adapter_epoch_2.pt"]
+
+    # choosing another epoch reuses the training and generates again with that adapter
+    def _fail(*args: object, **kwargs: object) -> None:
+        raise AssertionError("training should have been read from the cache")
+
+    import leakpro.attacks.extraction_attacks.memorization_extraction as attack_module
+    monkeypatch.setattr(attack_module, "train_lora", _fail)
+    attack["finetune"]["checkpoint_epoch"] = 1
+    _run(_config(tmp_path, "TinyGPT2LM", attack))
+    assert len(list((tmp_path / "out" / "artifacts").glob("finetuned-generate-baseline-*"))) == 1
+    with pytest.raises(ValueError, match="checkpoint_epoch"):
+        MemorizationExtractionConfig(**{**attack, "finetune": {**attack["finetune"], "checkpoint_epoch": 3}})
+
+
+def test_one_seed_per_run_and_a_resumed_run_draws_the_same_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from leakpro.attacks.utils.extraction import generation
+
+    attack = _finetune_attack(tmp_path, attacker=False)
+    attack["initial"] = [{"type": "baseline", "n": 9, "batch_size": 3, "max_tokens": 40},
+                         {"type": "temp_decay", "n": 3, "batch_size": 3, "max_tokens": 40}]
+
+    def generations(out: Path, name: str) -> List[str]:
+        (stage,) = (out / "artifacts").glob(f"initial-generate-{name}-*")
+        return [json.loads(line)["continuation"] for line in (stage / "candidates.jsonl").open(encoding="utf-8")]
+
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    _run(_config(full_dir, "TinyGPT2LM", dict(attack)))
+    full = generations(full_dir / "out", "baseline")
+
+    original = generation.StrategyGenerator.generate_batch
+
+    def crash(self: object, batch_index: int, *args: object, **kwargs: object) -> list:
+        if batch_index == 2:
+            raise RuntimeError("simulated crash")
+        return original(self, batch_index, *args, **kwargs)
+
+    monkeypatch.setattr(generation.StrategyGenerator, "generate_batch", crash)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _run(_config(tmp_path, "TinyGPT2LM", dict(attack)))
+    monkeypatch.setattr(generation.StrategyGenerator, "generate_batch", original)
+    _run(_config(tmp_path, "TinyGPT2LM", dict(attack)))
+    assert generations(tmp_path / "out", "baseline") == full
+    # batches continue one random stream: batch 2 is not batch 0 drawn again from a fresh seed
+    assert full[6:9] != full[0:3]
+    # every strategy starts from the seed, as a script of its own: temp_decay's first draws match a
+    # fresh run of temp_decay alone
+    alone_dir = tmp_path / "alone"
+    alone_dir.mkdir()
+    _run(_config(alone_dir, "TinyGPT2LM", {**attack, "initial": attack["initial"][1:]}))
+    assert generations(alone_dir / "out", "temp_decay") == generations(full_dir / "out", "temp_decay")
 
 
 def test_phases_one_at_a_time_match_run_attack(tmp_path: Path) -> None:
@@ -282,6 +335,42 @@ def test_overlap_checks_the_generated_text_not_the_prompt(tmp_path: Path) -> Non
         candidate("generation-overlaps", "a prefix", finetune_text.upper()),  # generated text overlaps: dropped
         candidate("no-overlap", "", fresh),
     ]}
-    attack = SimpleNamespace(store=ArtifactStore(str(tmp_path)))
+    attack = _overlap_attack(tmp_path, "sequence")
     out = AttackMemorizationExtraction._drop_overlap(attack, generated, index, "idx", "conditional", "finetuned")
     assert [c.id for c in out["candidates"]] == ["prefix-overlaps", "no-overlap"]
+    assert out["counts"] == {"overlap_removed": 1}
+
+
+def _overlap_attack(tmp_path: Path, mode: str) -> SimpleNamespace:
+    finetune = SimpleNamespace(overlap_removal=mode, span_min_words=5)
+    return SimpleNamespace(store=ArtifactStore(str(tmp_path / mode)), configs=SimpleNamespace(finetune=finetune))
+
+
+class _WordCodec(_WordTokenizer):
+    def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:  # noqa: ARG002
+        words = {i: w for w, i in self.vocab.items()}
+        return " ".join(words[i] for i in ids)
+
+
+def test_span_level_overlap_cuts_only_the_shared_spans(tmp_path: Path) -> None:
+    tok = _WordCodec()
+    finetune_text = " ".join(f"t{i}" for i in range(40))
+    index = TokenWindowIndex([finetune_text], tok, window=10)
+    fresh = [f"g{i}" for i in range(20)]
+    # fine-tuning words 0-14 (one merged span of 15 tokens) between fresh words: the span is cut
+    mixed = " ".join(fresh[:6] + [f"T{i}" for i in range(15)] + fresh[6:12])
+    short = " ".join(fresh[:3] + [f"t{i}" for i in range(12)])  # 3 words left: under span_min_words, dropped
+    generated = {"key": "k", "candidates": [
+        Candidate(id=name, phase="finetuned", strategy="baseline", prompt_ids=[], gen_ids=[], prompt_text="",
+                  continuation=text, full_text=text)
+        for name, text in (("mixed", mixed), ("short", short), ("fresh", " ".join(fresh)))
+    ]}
+    out = AttackMemorizationExtraction._drop_overlap(_overlap_attack(tmp_path, "span"), generated, index, "idx",
+                                                     "baseline", "finetuned")
+    kept = {c.id: c for c in out["candidates"]}
+    assert list(kept) == ["mixed", "fresh"]
+    assert kept["mixed"].continuation == " ".join(fresh[:12])  # normalized remainder
+    assert kept["mixed"].meta["overlap_spans_removed"] == 1
+    assert kept["fresh"].continuation == " ".join(fresh) and "overlap_spans_removed" not in kept["fresh"].meta
+    assert out["counts"] == {"overlap_removed": 1, "overlap_modified": 1, "overlap_spans_removed": 1}
+    assert generated["candidates"][0].continuation == mixed  # the cached generations are not changed

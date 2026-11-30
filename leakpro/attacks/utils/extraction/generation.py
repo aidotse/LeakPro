@@ -16,12 +16,13 @@ Both apply the logits processors in HuggingFace's order -- repetition penalty, m
 temperature decay, temperature, top-k, top-p -- and draw from the global torch RNG, so with the same
 seed they sample the same tokens.
 
-``top_k`` is passed explicitly: ``transformers`` 4.x applied ``top_k=50`` by default when sampling,
-while 5.x has no default, so leaving it out would change the samples between versions.
+``top_k`` is passed explicitly (0 when off): ``transformers`` 4.x applied ``top_k=50`` by default when
+sampling, while 5.x has no default, so leaving it out would change the samples between versions.
 """
 
 import json
 import math
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Literal, Optional, Protocol, Sequence, Tuple
@@ -115,7 +116,7 @@ class SamplingSettings:
     min_new_tokens: int = 0
     do_sample: bool = True
     temperature: float = 1.0
-    top_k: Optional[int] = 50
+    top_k: Optional[int] = None
     top_p: float = 1.0
     repetition_penalty: float = 1.0
     temp_decay: Optional[Tuple[float, float, int]] = None
@@ -260,7 +261,7 @@ def generate_tokens(
     settings: SamplingSettings,
     pad_id: int,
     eos_id: Optional[int],
-    seed: int,
+    seed: Optional[int],
     device: torch.device,
     backend: Literal["auto", "hf", "torch"] = "auto",
 ) -> List[List[int]]:
@@ -274,7 +275,7 @@ def generate_tokens(
         settings: Decoding settings.
         pad_id: Id used for left padding and after EOS.
         eos_id: End-of-sequence id, or None.
-        seed: Seed for the global torch RNG before generating.
+        seed: Seed for the global torch RNG before generating; None continues from the current state.
         device: Device to run on.
         backend: ``hf``, ``torch``, or ``auto`` (``hf`` when a ``generate()`` is available).
 
@@ -290,7 +291,8 @@ def generate_tokens(
 
     input_ids, attention_mask = left_pad(prompts, pad_id)
     input_ids, attention_mask = input_ids.to(device), attention_mask.to(device)
-    torch.manual_seed(seed)
+    if seed is not None:
+        torch.manual_seed(seed)
     if use_hf:
         new = _generate_hf(generate, input_ids, attention_mask, settings, pad_id, eos_id)
     else:
@@ -304,9 +306,52 @@ def generate_tokens(
     return rows
 
 
-def batch_seed(seed: int, strategy_index: int, batch_index: int) -> int:
-    """Seed for one generation batch, independent of batch size changes elsewhere and of resumes."""
-    return int(np.random.SeedSequence([seed, strategy_index, batch_index]).generate_state(1)[0])
+def _hpu_random() -> Optional[object]:
+    """The Gaudi RNG module, when Gaudi is in use."""
+    hpu = getattr(torch, "hpu", None)
+    if hpu is None or not getattr(hpu, "is_available", lambda: False)():
+        return None
+    import habana_frameworks.torch.hpu.random as hpu_random  # noqa: PLC0415
+
+    return hpu_random
+
+
+def set_global_seed(seed: int) -> None:
+    """Seed Python's, NumPy's and torch's global RNGs (CPU, CUDA and Gaudi), as ``transformers.set_seed``."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)  # also seeds every CUDA device
+    hpu_random = _hpu_random()
+    if hpu_random is not None:
+        hpu_random.manual_seed_all(seed)
+
+
+def rng_state() -> dict:
+    """The state of every global RNG that :func:`set_global_seed` seeds, as tensors and plain values."""
+    version, internal, gauss = random.getstate()
+    name, keys, pos, has_gauss, cached = np.random.get_state()
+    state = {
+        "python": [version, list(internal), gauss],
+        "numpy": [name, torch.from_numpy(keys.astype(np.int64)), int(pos), int(has_gauss), float(cached)],
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+    hpu_random = _hpu_random()
+    state["hpu"] = hpu_random.get_rng_state_all() if hpu_random is not None else []
+    return state
+
+
+def set_rng_state(state: dict) -> None:
+    """Restore the global RNGs from :func:`rng_state`."""
+    version, internal, gauss = state["python"]
+    random.setstate((version, tuple(internal), gauss))
+    name, keys, pos, has_gauss, cached = state["numpy"]
+    np.random.set_state((name, keys.numpy().astype(np.uint32), pos, has_gauss, cached))
+    torch.set_rng_state(state["torch"])
+    if state["cuda"]:
+        torch.cuda.set_rng_state_all(state["cuda"])
+    if state["hpu"]:
+        _hpu_random().set_rng_state_all(state["hpu"])
 
 
 
@@ -334,7 +379,7 @@ class StrategyGenerator:
     Args:
     ----
         name: Strategy name stored on every candidate.
-        strategy_index: Position of the strategy in the config (part of every batch seed).
+        strategy_index: Position of the strategy in the config.
         cfg: The strategy config (see ``GenStrategyConfig``).
         tok: Tokenizer.
         prefixes: Prefix texts (conditional only).
@@ -379,15 +424,19 @@ class StrategyGenerator:
         self: Self,
         batch_index: int,
         model: nn.Module,
-        seed: int,
-        device: torch.device,
+        seed: Optional[int] = None,
+        device: torch.device = None,
         backend: Literal["auto", "hf", "torch"] = "auto",
     ) -> List[Candidate]:
-        """Generate one batch and wrap every row as a :class:`Candidate`."""
+        """Generate one batch and wrap every row as a :class:`Candidate`.
+
+        ``seed`` seeds the global torch RNG first; None (as in the attack, which seeds once per
+        strategy) continues from the current RNG state.
+        """
         cfg, tok = self.cfg, self.tok
         rows = self._rows(batch_index)
         pad_id, eos_id = pad_id_of(tok), tok.eos_token_id
-        seed_b = batch_seed(seed, self.strategy_index, batch_index)
+        seed_b = seed
 
         if cfg.type == "conditional":
             prompt_texts = [self.prefixes[i] for i in rows]
