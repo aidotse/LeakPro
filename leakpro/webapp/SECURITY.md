@@ -5,18 +5,18 @@
 The webapp is **demo tooling for a trusted operator auditing their own model.**
 It is not a multi-tenant service and must not be deployed as one.
 
-To audit a model, the backend has to do two things that are arbitrary code
-execution by design:
+To audit a model, the backend has to do one thing that is arbitrary code
+execution by design: **execute user-supplied Python** (`arch.py`, `handler.py`,
+`dataset_handler.py`). The compatibility check and the audit run the operator's
+own model code.
 
-1. **Deserialize user model files** (`pickle`, `torch.load`, `joblib`) — you
-   cannot reconstruct a PyTorch checkpoint without it.
-2. **Execute user-supplied Python** (`arch.py`, `handler.py`,
-   `dataset_handler.py`) — the compatibility check and the audit run the
-   operator's own model code.
+That cannot be removed without removing the product, so the security boundary
+is **who can reach it**. Everything below exists to keep it reachable only by an
+authenticated local operator.
 
-Neither can be removed without removing the product. So the security boundary
-is **who can reach them**, not the operations themselves. Everything below
-exists to keep them reachable only by an authenticated local operator.
+Loading *files* is not code execution: datasets, weights and metadata are read
+in formats that cannot run code (see below). Nothing in the backend uses
+`pickle`, joblib's `load`/`dump`, or `torch.load` without `weights_only=True`.
 
 ## Controls
 
@@ -51,8 +51,8 @@ The UI prompts for the token once and stores it in `localStorage`.
 
 ## What is deliberately still possible
 
-An **authenticated** operator can upload a pickle and Python that run as the
-server process. That is the tool working as intended. It also means:
+An **authenticated** operator can upload Python (`arch.py`, `handler.py`,
+`dataset_handler.py`) that runs as the server process. That is the tool working as intended. It also means:
 
 - Do not hand the token to anyone you would not give a shell to.
 - Do not run this on a shared machine, a jump host, or anything internet-facing.
@@ -64,26 +64,28 @@ a file does when loaded — and auditing a model you did not train (a model-zoo
 or Kaggle download, a vendor's checkpoint) is a core LeakPro use case, so "only
 upload trusted files" is not an answer on its own.
 
-- **Datasets**: upload `.npz` (with `data` + `targets` entries), Parquet, CSV,
-  or JSONL. These are converted at the upload boundary into a server-generated
-  object; the uploaded bytes are never unpickled and structurally cannot
-  execute code. Pickled datasets (`.pkl`) remain supported for files you
-  created yourself, and the UI warns when one is selected.
-- **Weights**: `.pt` files are loaded with `weights_only=True` first, which
-  cannot execute code; only files that fail that path fall back to a full
-  (code-executing) load. A plain state dict from a third party loads safely.
-- **Architecture / handler code** (`arch.py`, `handler.py`): always executes —
-  that is its purpose. Never upload third-party Python you have not read.
-
-`security.RestrictedUnpickler` is used where only field names are needed
-(metadata validation) and never resolves an attacker-chosen callable. Its scope
-is that one endpoint: the compatibility check, the audit worker and the sample
-endpoints load the same files with full (code-executing) deserialization, behind
-authentication. Those paths all go through one loader,
-`leakpro.input_handler.mia_handler.load_dataset_file` (joblib, then a pickle
-that stubs classes it cannot import), which is a **compatibility shim, not a
-security boundary** — it resolves real classes whenever the import succeeds,
-and is safe only because it sits behind authentication.
+- **Datasets**: `.npz` (a LeakPro population, or `data` + `targets` entries),
+  `.npy`, Parquet, CSV, JSON or JSONL. They are read with
+  `np.load(..., allow_pickle=False)` or pandas and converted at the upload
+  boundary into `data_converted.npz`, a LeakPro population written by
+  `leakpro.utils.safe_io.save_population`. Every later step (training, the
+  compatibility check, the audit worker, the sample endpoints) reads that file
+  with `load_population`. Object arrays are rejected. Pickled datasets (`.pkl`)
+  are refused with a 400; `MIGRATING_FROM_PICKLE.md` explains how to convert a
+  file you created yourself.
+- **Weights** (`target_model.pt`): loaded only with
+  `torch.load(..., weights_only=True)`, which admits tensors and builtin
+  containers. A file holding a pickled `nn.Module` or any other object is
+  rejected, never unpickled; there is no fallback. Upload a state dict
+  (`torch.save(model.state_dict(), path)`). LeakPro requires torch >= 2.6
+  (CVE-2025-32434 affected `weights_only=True` before that).
+- **Metadata** (`model_metadata.json`) and the DP-SGD config
+  (`dpsgd_config.json`): plain JSON, validated with
+  `MIAMetaDataSchema.model_validate_json`. The `/check` endpoint reads the
+  same JSON in the server process, which is now harmless.
+- **Architecture / handler code** (`arch.py`, `handler.py`,
+  `dataset_handler.py`): always executes — that is its purpose. Never upload
+  third-party Python you have not read.
 
 The WebSocket log stream authenticates via a `?token=` query parameter (browsers
 cannot set headers on a WebSocket), so the token can appear in server access

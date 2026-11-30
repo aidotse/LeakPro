@@ -2,49 +2,24 @@
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from leakpro.input_handler.mia_handler import load_dataset_file
+from leakpro.utils.safe_io import load_population
 
 from .models import DataMeta
 
 
 def _try_load(path: Path) -> Any:
+    """Load a dataset for inspection. Only formats that cannot run code on load are read."""
     suffix = path.suffix.lower()
     if suffix == ".npy":
-        # Plain arrays load without pickle; only object arrays need the fallback.
-        try:
-            return np.load(path, allow_pickle=False)
-        except ValueError:
-            return np.load(path, allow_pickle=True)
-    if suffix in {".pkl", ".pickle"}:
-        # Add common LeakPro handler directories to sys.path so custom
-        # classes (e.g. cifar_handler.UserDataset) can be unpickled.
-        import sys
-        _leakpro_root = Path(__file__).parents[3]
-        _extra_paths = [
-            str(_leakpro_root / "examples" / "mia" / "cifar"),
-            str(_leakpro_root / "examples" / "mia" / "tabular_mia"),
-            str(_leakpro_root),
-        ]
-        for p in _extra_paths:
-            if p not in sys.path:
-                sys.path.insert(0, p)
-        # Same loader as LeakPro core and the training path: joblib, then a
-        # pickle that stubs classes it cannot import. Not a security boundary;
-        # reaching it requires an authenticated request.
-        return load_dataset_file(str(path))
-    if suffix == ".pt":
-        import torch
-        # Tensors and state dicts load without executing pickled code.
-        try:
-            return torch.load(path, map_location="cpu", weights_only=True)
-        except Exception:
-            return torch.load(path, map_location="cpu", weights_only=False)
+        return np.load(path, allow_pickle=False)
+    if suffix == ".npz":
+        population = load_population(path)
+        return {"data": population.data, "targets": population.targets}
     if suffix == ".csv":
         import pandas as pd
         return pd.read_csv(path)

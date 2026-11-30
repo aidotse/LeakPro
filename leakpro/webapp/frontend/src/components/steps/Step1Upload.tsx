@@ -15,8 +15,8 @@ HOW TO ADAPT THIS FILE
 ───────────────────────
   IMAGE data (e.g. CIFAR, CelebA):
     - data shape : (N, C, H, W), float32
-    - If your .pkl stores raw uint8 pixels [0-255], divide by 255 first (see below).
-    - If your .pkl already stores ImageNet-normalised tensors (values ~[-2, 2]),
+    - If your .npz stores raw uint8 pixels [0-255], divide by 255 first (see below).
+    - If your .npz already stores ImageNet-normalised arrays (values ~[-2, 2]),
       skip the assert and the _normalize step — just return self.data[index] directly.
 
   TABULAR data (e.g. health records, structured CSV):
@@ -272,9 +272,9 @@ export default function Step1Upload({ jobId, onDone, initialMeta }: Props) {
         <h2 className="text-4xl font-black tracking-tight">Load Dataset</h2>
         <p className="text-slate-600 dark:text-slate-200 text-lg max-w-2xl">
           Point to your training dataset on the server, or upload a file from your local machine.
-          Prefer NumPy (.npz with data + targets), Parquet, CSV, or JSONL — these cannot
-          execute code when loaded. Pickled formats (.pkl / .pt) also work but run code on
-          load, so only use them for files you created yourself.
+          Supported formats are NumPy (.npz with data + targets, or .npy), Parquet, CSV, JSON
+          and JSONL. None of them can execute code when loaded. Pickled files (.pkl) are not
+          accepted; see MIGRATING_FROM_PICKLE.md to convert one you created yourself.
         </p>
       </div>
 
@@ -331,7 +331,7 @@ function ServerPathForm({ jobId, onDone, initialMeta }: { jobId: string; onDone:
               value={path}
               onChange={(e) => { setPath(e.target.value); setMeta(null); setError(null); }}
               onKeyDown={(e) => e.key === "Enter" && validate()}
-              placeholder="/absolute/path/to/data.pkl"
+              placeholder="/absolute/path/to/data.npz"
               className="flex-1 bg-transparent outline-none text-sm font-mono text-slate-900 placeholder:text-slate-400"
             />
           </div>
@@ -394,8 +394,6 @@ function UploadForm({ jobId, onDone, initialMeta }: { jobId: string; onDone: (m:
   const [meta, setMeta] = useState<DataMeta | null>(initialMeta ?? null);
   const [handlerUploaded, setHandlerUploaded] = useState(!!initialMeta);
 
-  const isPickleBased = (name: string) => /\.(pkl|pickle|pt)$/i.test(name);
-
   const handleFile = useCallback(async (f: File) => {
     setFile(f);
     setError(null);
@@ -431,7 +429,7 @@ function UploadForm({ jobId, onDone, initialMeta }: { jobId: string; onDone: (m:
         }`}
     >
       <input type="file" className="hidden"
-        accept=".npz,.csv,.jsonl,.json,.parquet,.npy,.pkl,.pt,.pth"
+        accept=".npz,.csv,.jsonl,.json,.parquet,.npy"
         onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])} />
       <div className="size-16 rounded-full bg-primary/10 flex items-center justify-center text-primary mb-6">
         <span className="material-symbols-outlined text-3xl">{file ? "check_circle" : "upload_file"}</span>
@@ -445,7 +443,7 @@ function UploadForm({ jobId, onDone, initialMeta }: { jobId: string; onDone: (m:
         ) : (
           <>
             <h3 className="text-xl font-bold mb-2">Drag and drop your file here</h3>
-            <p className="text-slate-500 dark:text-slate-200">.npz, CSV, JSONL, Parquet, .npy, .pkl, .pt — up to 2 GB</p>
+            <p className="text-slate-500 dark:text-slate-200">.npz, CSV, JSON, JSONL, Parquet, .npy — up to 2 GB</p>
           </>
         )}
       </div>
@@ -458,16 +456,6 @@ function UploadForm({ jobId, onDone, initialMeta }: { jobId: string; onDone: (m:
       {error && <p className="mt-4 text-sm text-red-500">{error}</p>}
     </label>
 
-    {file && isPickleBased(file.name) && (
-      <div className="flex items-start gap-2 p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-sm">
-        <span className="material-symbols-outlined text-base mt-0.5">warning</span>
-        <span>
-          Pickled files (<code>.pkl</code>/<code>.pt</code>) execute code when the server loads
-          them. Only upload files you created or fully trust — for third-party datasets,
-          export to <code>.npz</code> or Parquet instead.
-        </span>
-      </div>
-    )}
     {meta && (
       <>
         <div className="flex flex-col gap-4 p-5 rounded-xl border border-green-500/30 bg-green-500/5">

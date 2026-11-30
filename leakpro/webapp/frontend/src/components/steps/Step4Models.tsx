@@ -207,10 +207,10 @@ function UploadModelForm({ jobId, onAdded, onUpdated, existingNames }: {
         <div className="rounded-lg border border-slate-200 dark:border-surface-border p-4 space-y-3">
           <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Model weights</p>
           <ServerOrUpload
-            label="Weights file (.pkl / .pt / .pth)"
-            hint="Saved with torch.save(model.state_dict(), path)"
+            label="Weights file (.pt / .pth)"
+            hint="A state dict saved with torch.save(model.state_dict(), path); loaded with weights_only=True"
             icon="save"
-            accept=".pkl,.pt,.pth"
+            accept=".pt,.pth"
             onFile={async (f) => { setResult(null); setCheckError(null); await api.uploadWeights(jobId, name, f); }}
             onPath={async (p) => { setResult(null); setCheckError(null); await api.setWeightsPath(jobId, name, p); }}
             onDone={() => setWeightsUploaded(true)}
@@ -247,10 +247,10 @@ function UploadModelForm({ jobId, onAdded, onUpdated, existingNames }: {
       <div className="rounded-lg border border-slate-200 dark:border-surface-border p-4 space-y-3">
         <p className="text-xs font-bold uppercase tracking-wider text-slate-500">Model metadata</p>
         <ServerOrUpload
-          label="Metadata file (.pkl)"
-          hint="Contains train/test indices, optimizer, criterion, and training results"
+          label="Metadata file (.json)"
+          hint="model_metadata.json from LeakPro.save_mia_metadata: train/test indices, optimizer, criterion, results"
           icon="description"
-          accept=".pkl"
+          accept=".json"
           onFile={async (f) => { setMetaValidation(null); await api.uploadModelMetadata(jobId, name, f); }}
           onPath={async (p) => { setMetaValidation(null); await api.setMetadataPath(jobId, name, p); }}
           onDone={() => setMetaUploaded(true)}

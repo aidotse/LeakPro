@@ -29,8 +29,8 @@ from leakpro.schemas import EvalOutput, TrainingOutput
 
 def _default_train(loader, model, criterion, optimizer, epochs,
                    dpsgd_metadata_path=None, virtual_batch_size=16, binary=False):
-    """Built-in training loop. Pass dpsgd_metadata_path to activate DP-SGD."""
-    import os, pickle
+    """Built-in training loop. Pass dpsgd_metadata_path (a dpsgd_config.json) to activate DP-SGD."""
+    import json, os
     import torch
     from tqdm import tqdm
 
@@ -83,8 +83,8 @@ def _default_train(loader, model, criterion, optimizer, epochs,
 
         if not os.path.exists(dpsgd_metadata_path):
             raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_metadata_path}")
-        with open(dpsgd_metadata_path, "rb") as f:
-            cfg = pickle.load(f)
+        with open(dpsgd_metadata_path, encoding="utf-8") as f:
+            cfg = json.load(f)
 
         sample_rate = 1 / len(loader)
         _accountant = cfg.get("accountant", "prv")
@@ -261,14 +261,18 @@ _PRESET_ARCHS: dict[str, str] = {
     "tabular_mlp":      _PRESET_ARCH_TABULAR,
 }
 
+from pydantic import ValidationError
+
+from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL_FILE
+from leakpro.schemas import MIAMetaDataSchema
+from leakpro.utils.safe_io import load_json, save_json
+
 from .checker import run_check
 from .dataio import convert_upload, load_dataset
-from .inspector import inspect
 from .security import (
     ALLOWED_ORIGINS,
     bearer_from_header,
     confine,
-    load_metadata_fields,
     origin_is_allowed,
     path_is_protected,
     safe_copy,
@@ -393,8 +397,8 @@ app = FastAPI(title="LeakPro Webapp API", version="0.1.0", lifespan=lifespan)
 async def _require_auth(request, call_next):
     """Gate the API surface behind a bearer token and an origin allowlist.
 
-    The backend deserializes user pickles and executes user-supplied Python by
-    design, so every route that can reach those sinks must be authenticated.
+    The backend executes user-supplied Python (arch.py, handler.py) by design,
+    so every route that can reach it must be authenticated.
     Fail closed: only the static SPA paths are exempt, so the UI can load and
     prompt for the token; any route added later is protected by default.
     """
@@ -475,14 +479,19 @@ async def get_status(job_id: str) -> dict:
 # Step 1 — Upload dataset
 # ---------------------------------------------------------------------------
 
+_UNSUPPORTED_DATA_FORMAT = (
+    "Unsupported dataset format. Upload .npz (data + targets), .npy, .csv, .json, .jsonl or .parquet."
+)
+
+
 @app.post("/jobs/{job_id}/upload/data", response_model=DataMeta)
 async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
     job = _get_job(job_id)
     dest = _job_dir(job_id) / f"data{safe_suffix(file.filename)}"
     save_upload(file.file, dest)
     # Safe formats (.npz/.parquet/.csv/...) are converted here, at the trust
-    # boundary, into a server-generated pickle — the uploaded bytes are never
-    # unpickled. Legacy pickle formats fall through to inspect().
+    # boundary, into a server-generated population .npz. Nothing is ever
+    # unpickled; .pkl uploads are rejected by convert_upload.
     try:
         converted = convert_upload(dest, _job_dir(job_id))
     except HTTPException:
@@ -491,10 +500,9 @@ async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
         _logger.exception("convert_upload failed for job %s", job_id)
         raise HTTPException(status_code=400,
                             detail=safe_detail(e, "Failed to convert upload")) from e
-    if converted is not None:
-        dest, meta = converted
-    else:
-        meta = inspect(dest)
+    if converted is None:
+        raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
+    dest, meta = converted
     job["data_path"] = str(dest)
     job["data_meta"] = meta.model_dump()
     _save_job(job_id)
@@ -512,10 +520,9 @@ async def set_data_path(job_id: str, body: dict) -> DataMeta:
         raise HTTPException(status_code=400, detail="Path is not a file")
     try:
         converted = convert_upload(path, _job_dir(job_id))
-        if converted is not None:
-            path, meta = converted
-        else:
-            meta = inspect(path)
+        if converted is None:
+            raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
+        path, meta = converted
     except HTTPException:
         raise
     except Exception as e:
@@ -626,7 +633,7 @@ async def upload_weights(job_id: str, model_name: str, file: UploadFile) -> dict
     _get_job(job_id)
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
-    dest = model_dir / "target_model.pkl"
+    dest = model_dir / TARGET_MODEL_FILE
     save_upload(file.file, dest)
     return {"ok": True, "path": str(dest)}
 
@@ -636,7 +643,7 @@ async def upload_model_metadata(job_id: str, model_name: str, file: UploadFile) 
     _get_job(job_id)
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
-    dest = model_dir / "model_metadata.pkl"
+    dest = model_dir / TARGET_METADATA_FILE
     save_upload(file.file, dest)
     return {"ok": True, "path": str(dest)}
 
@@ -651,32 +658,35 @@ async def set_model_metadata_path(job_id: str, body: dict) -> dict:
         raise HTTPException(status_code=400, detail="Path does not exist")
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
-    dest = model_dir / "model_metadata.pkl"
+    dest = model_dir / TARGET_METADATA_FILE
     safe_copy(path, dest)
     return {"ok": True, "path": str(dest)}
 
 
 @app.post("/jobs/{job_id}/validate/model-metadata")
 async def validate_model_metadata(job_id: str, model_name: str) -> dict:
-    """Check that an uploaded model_metadata.pkl has all required MIA fields."""
+    """Validate an uploaded model_metadata.json against MIAMetaDataSchema (plain JSON, never unpickled)."""
     _get_job(job_id)
     model_name = safe_name(model_name, "model_name")
-    meta_path = _job_dir(job_id) / "models" / model_name / "model_metadata.pkl"
+    meta_path = _job_dir(job_id) / "models" / model_name / TARGET_METADATA_FILE
     if not meta_path.exists():
         raise HTTPException(status_code=400, detail="No metadata file uploaded yet")
 
     required = ["train_indices", "test_indices", "optimizer", "criterion",
                 "data_loader", "epochs", "train_result", "test_result", "dataset"]
     try:
-        raw = load_metadata_fields(meta_path)
-        attrs: dict = raw.__dict__ if hasattr(raw, "__dict__") else (raw if isinstance(raw, dict) else {})
-        present = [k for k in required if k in attrs]
-        missing = [k for k in required if k not in attrs]
-        return {"ok": not missing, "present_fields": present, "missing_fields": missing}
+        load_json(meta_path, MIAMetaDataSchema)
+        return {"ok": True, "present_fields": required, "missing_fields": []}
+    except ValidationError as e:
+        problems = {str(err["loc"][0]) for err in e.errors() if err.get("loc")}
+        missing = [k for k in required if k in problems]
+        return {"ok": False, "present_fields": [k for k in required if k not in problems],
+                "missing_fields": missing,
+                "error": safe_detail(e, f"Invalid metadata fields: {', '.join(sorted(problems))}")}
     except Exception as e:
         _logger.exception("metadata validation failed for job %s", job_id)
         return {"ok": False, "present_fields": [], "missing_fields": required,
-                "error": safe_detail(e, "Failed to read metadata")}
+                "error": safe_detail(e, "Failed to read metadata (expected model_metadata.json)")}
 
 
 @app.post("/jobs/{job_id}/weights-path")
@@ -688,7 +698,7 @@ async def set_weights_path(job_id: str, body: dict) -> dict:
         raise HTTPException(status_code=400, detail="Path does not exist")
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
-    dest = model_dir / "target_model.pkl"
+    dest = model_dir / TARGET_MODEL_FILE
     safe_copy(path, dest)
     return {"ok": True, "path": str(dest)}
 
@@ -699,7 +709,7 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
     model_name = safe_name(model_name, "model_name")
     job_dir = _job_dir(job_id)
     arch_path = job_dir / "arch.py"
-    weights_path = job_dir / "models" / model_name / "target_model.pkl"
+    weights_path = job_dir / "models" / model_name / TARGET_MODEL_FILE
     data_meta = job.get("data_meta", {})
     data_shape = data_meta.get("shape", [3, 32, 32])
     # Convert channel-last (H,W,C) → channel-first (C,H,W) for the dummy forward pass
@@ -722,18 +732,11 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
     if existing is None:
         _train_acc, _test_acc = None, None
         try:
-            import joblib as _jl
-            _meta = _jl.load(job_dir / "models" / model_name / "model_metadata.pkl")
-            _attrs = _meta.__dict__ if hasattr(_meta, "__dict__") else (_meta if isinstance(_meta, dict) else {})
-            _tr = _attrs.get("train_result")
-            _te = _attrs.get("test_result")
-            if _tr is not None:
-                _v = getattr(_tr, "accuracy", None) or (_tr.get("accuracy") if isinstance(_tr, dict) else None)
-                _train_acc = float(_v) if _v is not None else None
-            if _te is not None:
-                _v = getattr(_te, "accuracy", None) or (_te.get("accuracy") if isinstance(_te, dict) else None)
-                _test_acc = float(_v) if _v is not None else None
-        except Exception:
+            # Plain JSON (F-03: this used to unpickle the uploaded file in the server process).
+            _meta = load_json(job_dir / "models" / model_name / TARGET_METADATA_FILE, MIAMetaDataSchema)
+            _train_acc = float(_meta.train_result.accuracy)
+            _test_acc = float(_meta.test_result.accuracy)
+        except Exception:  # noqa: BLE001 - missing or invalid metadata just leaves the accuracies unknown
             pass
         job_models.append({
             "name": model_name,
@@ -882,7 +885,7 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 import inspect as _inspect2
                 import torch.nn as _nn2
 
-                # Register job_dir on sys.path so pickle can reimport the module by name
+                # Register job_dir on sys.path so arch.py can import sibling modules from the job dir
                 if str(job_dir) not in _sys.path:
                     _sys.path.insert(0, str(job_dir))
 
@@ -978,11 +981,10 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             else:
                 optimizer = optim.Adam(model.parameters(), lr=params.learning_rate)
 
-            # Build dpsgd_dic.pkl if training with DP-SGD
+            # Build dpsgd_config.json if training with DP-SGD
             _dpsgd_path = None
             _vbs = params.virtual_batch_size or 16
             if params.dpsgd:
-                import pickle as _pkl
                 _accountant = params.accountant if params.accountant in ("prv", "rdp") else "prv"
                 _dpsgd_meta = {
                     "target_epsilon":    params.target_epsilon or 5.0,
@@ -994,9 +996,8 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                     "eps_error":         0.01,
                     "max_grad_norm":     params.max_grad_norm or 1.0,
                 }
-                _dpsgd_path = target_folder / "dpsgd_dic.pkl"
-                with open(_dpsgd_path, "wb") as _f:
-                    _pkl.dump(_dpsgd_meta, _f)
+                _dpsgd_path = target_folder / "dpsgd_config.json"
+                save_json(_dpsgd_meta, _dpsgd_path)
                 log_q.put(f"[train] DP-SGD config saved (ε={_dpsgd_meta['target_epsilon']}, δ={_dpsgd_meta['target_delta']}, max_grad_norm={_dpsgd_meta['max_grad_norm']})")
 
             # Monkey-patch tqdm to emit __PROGRESS__ markers
@@ -1051,12 +1052,11 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
 
             # Save trained model
             import json as _json
-            torch.save(result.model.state_dict(), target_folder / "target_model.pkl")
+            from leakpro import LeakPro  # noqa: PLC0415
+            LeakPro.save_target_model(result.model, target_folder)
 
             # Evaluate on test set and save MIA metadata
             try:
-                from leakpro import LeakPro  # noqa: PLC0415
-                import pickle as _pickle
                 metadata = LeakPro.make_mia_metadata(
                     train_result=result,
                     optimizer=optimizer,
@@ -1068,12 +1068,11 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                     test_indices=test_indices_list,
                     dataset_name="cifar10",
                 )
-                with open(target_folder / "model_metadata.pkl", "wb") as _f:
-                    _pickle.dump(metadata, _f)
-                log_q.put(f"[train] model_metadata.pkl saved  (train={len(train_indices_list)}, test={len(test_indices_list)})")
+                LeakPro.save_mia_metadata(metadata, target_folder)
+                log_q.put(f"[train] {TARGET_METADATA_FILE} saved  (train={len(train_indices_list)}, test={len(test_indices_list)})")
             except Exception as _meta_err:  # noqa: BLE001
                 import traceback as _tb
-                log_q.put(f"[train] WARNING: could not save model_metadata.pkl: {_meta_err}\n{_tb.format_exc()}")
+                log_q.put(f"[train] WARNING: could not save {TARGET_METADATA_FILE}: {_meta_err}\n{_tb.format_exc()}")
             train_acc = None
             test_acc = None
             loss_history: list = []
