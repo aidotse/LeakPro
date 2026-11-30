@@ -10,6 +10,7 @@ prepare them for use in latent-space gradient inversion attacks.
 
 from __future__ import annotations
 
+import argparse
 import logging
 from pathlib import Path
 from typing import Any
@@ -35,8 +36,9 @@ def load_pretrained_gan(
     - DCGAN weights published in the GitHub repository ``{user}/gan-vae-pretrained-pytorch``
       (e.g. csinva/gan-vae-pretrained-pytorch)
 
-    DCGAN and custom weights are loaded with ``torch.load(weights_only=True)``: a file holding anything but
-    tensors is rejected rather than unpickled.
+    Every checkpoint is loaded with ``torch.load(weights_only=True)``: a file holding anything but tensors and
+    builtin containers (for example a pickled ``nn.Module``) is rejected rather than unpickled. StyleGAN2 and
+    custom generators are therefore rebuilt from ``model_class`` and a *state dict*.
 
     Args:
         checkpoint_path: Path to local checkpoint file (optional if using github_model)
@@ -50,8 +52,18 @@ def load_pretrained_gan(
             - latent_dim: Latent dimension (default: 100; the GitHub DCGANs only exist with 100)
             - img_channels, feature_maps: DCGAN output channels (default 3) and base width (default 64)
             - epoch: Model epoch for GitHub models (default: model-specific)
-            - trust_checkpoint: StyleGAN2 only. Its checkpoints hold pickled modules, which ``torch.load``
-              can only restore by running arbitrary code from the file; pass ``True`` only for a file you trust.
+            - model_class: required for ``"stylegan2"`` and ``"custom"``; the generator class, built as
+              ``model_class(**remaining_kwargs)`` before the state dict is loaded into it.
+
+    StyleGAN2 checkpoints:
+        rosinality/stylegan2-pytorch training checkpoints (``{"g_ema": state_dict, ..., "args": Namespace}``)
+        load directly; the generator is taken from ``g_ema``, then ``generator``, then ``state_dict``. NVIDIA
+        stylegan2-ada ``.pkl`` files are pickled modules and cannot be loaded; convert them inside NVIDIA's
+        repository first::
+
+            import legacy, torch
+            G = legacy.load_network_pkl(open("ffhq.pkl", "rb"))["G_ema"]
+            torch.save(G.state_dict(), "ffhq_g_ema.pt")
 
     Returns:
         generator: Loaded generator in eval mode
@@ -59,7 +71,8 @@ def load_pretrained_gan(
     Raises:
         FileNotFoundError: If checkpoint doesn't exist
         ValueError: If architecture or GitHub model is unknown, both checkpoint_path and github_model are None,
-            or a StyleGAN2 checkpoint is loaded without ``trust_checkpoint=True``
+            ``model_class`` is missing for ``"stylegan2"``/``"custom"``, or the checkpoint holds anything other
+            than tensors (it is never unpickled)
         RuntimeError: If the download fails
 
     """
@@ -102,46 +115,38 @@ def load_pretrained_gan(
 def _load_stylegan2(
     checkpoint_path: Path,
     device: torch.device,
-    trust_checkpoint: bool = False,
-    **kwargs: Any,  # noqa: ANN401, ARG001 -- genuinely heterogeneous value; kwargs accepted for a uniform loader signature
+    model_class: type[nn.Module] | None = None,
+    **kwargs: Any,  # noqa: ANN401 -- genuinely heterogeneous value
 ) -> nn.Module:
-    """Load StyleGAN2 generator.
+    """Load a StyleGAN2 generator: build ``model_class(**kwargs)`` and load a state dict into it.
+
+    The state dict is taken from ``g_ema`` (the EMA generator of rosinality/stylegan2-pytorch), then
+    ``generator``, then ``state_dict``, or the checkpoint itself. ``argparse.Namespace`` is the one class
+    admitted besides tensors, because rosinality training checkpoints store their ``args`` that way and a
+    Namespace only holds attributes. See :func:`load_pretrained_gan` for converting NVIDIA ``.pkl`` files.
 
     Args:
-        checkpoint_path: Path to checkpoint
+        checkpoint_path: Path to the checkpoint
         device: Target device
-        trust_checkpoint: Confirms the file is trusted. StyleGAN2 checkpoints hold pickled modules, and
-            unpickling them runs code from the file.
-        **kwargs: Additional arguments
+        model_class: Generator class (e.g. rosinality's ``model.Generator``)
+        **kwargs: Arguments for the generator constructor (e.g. ``size``, ``style_dim``, ``n_mlp``)
 
     Returns:
         StyleGAN2 generator
 
     Raises:
-        ValueError: Without ``trust_checkpoint=True``.
+        ValueError: If ``model_class`` is not provided or no state dict is found.
 
     """
-    if not trust_checkpoint:
+    if model_class is None:
         raise ValueError(
-            "StyleGAN2 checkpoints hold pickled modules, and loading them runs code from the file. "
-            "Pass trust_checkpoint=True to load_pretrained_gan only for a checkpoint you trust."
+            "architecture='stylegan2' requires model_class (the generator class, e.g. rosinality's "
+            "model.Generator) plus its constructor arguments; the checkpoint must hold a state dict."
         )
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
-    # Extract generator (checkpoint format varies)
-    if "generator" in checkpoint:
-        generator = checkpoint["generator"]
-    elif "g_ema" in checkpoint:
-        generator = checkpoint["g_ema"]
-    elif isinstance(checkpoint, nn.Module):
-        generator = checkpoint
-    else:
-        raise ValueError(
-            f"Could not find generator in checkpoint. "
-            f"Available keys: {list(checkpoint.keys()) if isinstance(checkpoint, dict) else 'N/A'}"
-        )
-
-    return generator
+    return _load_state_dict_generator(
+        checkpoint_path, device, model_class, kwargs,
+        keys=("g_ema", "generator", "state_dict"), safe_globals=(argparse.Namespace,),
+    )
 
 
 def _load_dcgan(
@@ -204,12 +209,33 @@ def _load_custom(
     """
     if model_class is None:
         raise ValueError("model_class must be provided for custom architecture")
-    generator = model_class(**kwargs)
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-    for key in ("generator", "state_dict"):
-        if key in checkpoint:
-            checkpoint = checkpoint[key]
-            break
+    return _load_state_dict_generator(checkpoint_path, device, model_class, kwargs, keys=("generator", "state_dict"))
+
+
+def _load_state_dict_generator(
+    checkpoint_path: Path,
+    device: torch.device,
+    model_class: type[nn.Module],
+    init_kwargs: dict[str, Any],
+    *,
+    keys: tuple[str, ...],
+    safe_globals: tuple[type, ...] = (),
+) -> nn.Module:
+    """Build ``model_class(**init_kwargs)`` and load the state dict found under the first of ``keys``.
+
+    The file is read with ``torch.load(weights_only=True)``; ``safe_globals`` may admit a few extra plain
+    data classes, nothing that runs code on load.
+    """
+    generator = model_class(**init_kwargs)
+    with torch.serialization.safe_globals(list(safe_globals)):
+        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    if isinstance(checkpoint, dict):
+        for key in keys:
+            if key in checkpoint:
+                checkpoint = checkpoint[key]
+                break
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f"No state dict found in {checkpoint_path} (looked under {keys}).")
     generator.load_state_dict(checkpoint)
     return generator
 
