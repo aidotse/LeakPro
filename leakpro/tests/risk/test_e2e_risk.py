@@ -16,7 +16,6 @@ import json
 import tempfile
 from pathlib import Path
 
-import joblib
 import pytest
 import torch
 import yaml
@@ -25,6 +24,7 @@ from torch import nn
 from leakpro import LeakPro
 from leakpro.reporting.report_handler import ReportHandler
 from leakpro.risk import RiskAssessment, UseCaseProfile, assess_risk
+from leakpro.utils.safe_io import load_population, load_state_dict, save_state_dict
 from leakpro.tests.mia_attacks.attacks.test_all_attacks_end_to_end import (
     TRAIN_INDICES,
     TinyImageInputHandler,
@@ -46,17 +46,17 @@ def _overfit_target(run_dir: Path) -> None:
         run_dir: Run directory written by ``_create_image_e2e_config``.
 
     """
-    population = joblib.load(run_dir / "tiny_cifar.pkl")
-    state_path = run_dir / "target" / "target_model.pkl"
+    population = load_population(run_dir / "tiny_cifar.npz")
+    state_path = run_dir / "target" / "target_model.pt"
     model = TinyImageTargetModel()
-    model.load_state_dict(torch.load(state_path))
+    model.load_state_dict(load_state_dict(state_path))
     inputs, labels = population.data[TRAIN_INDICES], population.targets[TRAIN_INDICES]
     optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
     for _ in range(OVERFIT_EPOCHS):
         optimizer.zero_grad()
         nn.functional.cross_entropy(model(inputs), labels).backward()
         optimizer.step()
-    torch.save(model.state_dict(), state_path)
+    save_state_dict(model.state_dict(), state_path)
 
 
 @pytest.fixture

@@ -5,13 +5,11 @@
 """Parent class for user inputs."""
 
 import inspect
-import pickle
 import types
+from pathlib import Path
 
-import joblib
 import numpy as np
 import torch
-from pydantic import BaseModel
 from torch import nn, optim
 from torch.utils.data import DataLoader
 
@@ -20,62 +18,15 @@ from leakpro.input_handler.user_imports import get_class_from_module, import_mod
 from leakpro.schemas import DataLoaderConfig, LossConfig, MIAMetaDataSchema, OptimizerConfig
 from leakpro.utils.import_helper import Any, Self, Tuple
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import check_legacy_sibling, load_json, load_population, load_state_dict, reject_legacy_pickle
 
-
-class _DatasetStub:
-    """Placeholder for dataset classes that cannot be resolved during unpickling."""
-
-    def __len__(self) -> int:
-        d = object.__getattribute__(self, "__dict__")
-        for k in ("data", "x", "X", "targets", "y", "Y"):
-            if k in d:
-                return len(d[k])
-        return 0
-
-    def __getitem__(self, idx: int) -> tuple:
-        d = object.__getattribute__(self, "__dict__")
-        data = d.get("data", d.get("x", d.get("X")))
-        targets = d.get("targets", d.get("y", d.get("Y")))
-        return (data[idx] if data is not None else None,
-                targets[idx] if targets is not None else None)
-
-
-class _SafeUnpickler(pickle.Unpickler):
-    """Unpickler that stubs unknown classes instead of raising ImportError."""
-
-    def find_class(self, module: str, name: str) -> type:
-        try:
-            return super().find_class(module, name)
-        except (ImportError, AttributeError):
-            return type(name, (_DatasetStub,), {"__qualname__": name})
-
-
-def load_dataset_file(path: str) -> Any:  # noqa: ANN401 - arbitrary user dataset object
-    """Load a dataset object from disk: joblib first, then a pickle that stubs missing classes.
-
-    joblib is tried first because it reads both plain pickles and joblib's own
-    format (which embeds NumPy arrays and is not plain-pickle readable). If both
-    loaders fail, the joblib error is chained so the real cause is visible instead
-    of the fallback's generic "invalid load key".
-    """
-    with open(path, "rb") as file:
-        try:
-            return joblib.load(file)
-        except Exception as joblib_error:
-            file.seek(0)
-            try:
-                obj = _SafeUnpickler(file).load()
-            except Exception as pickle_error:
-                raise RuntimeError(
-                    f"Could not load dataset file '{path}': joblib failed with {joblib_error!r}; "
-                    f"pickle fallback failed with {pickle_error!r}"
-                ) from joblib_error
-            logger.info("Loaded dataset via safe unpickler (missing module stub)")
-            return obj
+#: Files LeakPro reads from ``target.target_folder``.
+TARGET_MODEL_FILE = "target_model.pt"
+TARGET_METADATA_FILE = "model_metadata.json"
 
 
 def _fix_bn_inplace(model: torch.nn.Module) -> None:
-    """Replace BatchNorm layers with GroupNorm in-place (no clone/pickle needed)."""
+    """Replace BatchNorm layers with GroupNorm in-place (no deepcopy-based clone needed)."""
     for name, module in list(model.named_children()):
         if isinstance(module, (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d)):
             num_groups = min(32, module.num_features)
@@ -92,6 +43,9 @@ class MIAHandler:
     def __init__(self:Self, configs: dict, user_input_handler:AbstractInputHandler,
                  training_handler:AbstractInputHandler = None) -> None:
         self.configs = configs
+        # UserDataset always comes from the data handler (user_input_handler). It is needed before the
+        # population is loaded, because the population is rebuilt with it.
+        self.UserDataset = user_input_handler.UserDataset
         self._load_model_class()
         self._load_target_metadata()
         self._load_trained_target_model()
@@ -110,27 +64,31 @@ class MIAHandler:
                     attr = types.MethodType(attr, self)
                 setattr(self, name, attr)
 
-        # UserDataset always comes from the data handler (user_input_handler)
-        self.UserDataset = user_input_handler.UserDataset
-
     def _load_population(self:Self) -> None:
-        """Default implementation of the population loading."""
+        """Load the population ``.npz`` and rebuild it with the data handler's ``UserDataset``.
+
+        The file holds only arrays and JSON (see :mod:`leakpro.utils.safe_io`), so loading it cannot run
+        code. Old pickled populations (``.pkl``) are refused with a pointer to the migration instructions.
+        """
+        data_path = self.configs.target.data_path
+        reject_legacy_pickle(data_path, expected="a LeakPro population .npz (see leakpro.utils.safe_io.save_population)")
         try:
-            self.population = load_dataset_file(self.configs.target.data_path)
-            try:
-                self.population_size = len(self.population)
-            except TypeError as e:
-                raise TypeError(
-                    f"The population file at '{self.configs.target.data_path}' is not compatible with the "
-                    f"current dataset handler. This usually means the .pkl was created with an older or "
-                    f"different handler class. Please regenerate the population file using your current "
-                    f"dataset_handler.py and re-upload it. Original error: {e}"
-                ) from e
-            if not self._is_indexable(self.population):
-                raise ValueError("Population dataset is not indexable.")
-            logger.info(f"Loaded population dataset from {self.configs.target.data_path}")
+            population = load_population(data_path)
         except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the population dataset at {self.configs.target.data_path}") from e
+            raise FileNotFoundError(f"Could not find the population dataset at {data_path}") from e
+        try:
+            self.population = self.UserDataset(population.data, population.targets, **population.params)
+        except TypeError as e:
+            raise TypeError(
+                f"Could not rebuild the population from '{data_path}' with {self.UserDataset.__qualname__}: the "
+                f"stored params {sorted(population.params)} do not match its constructor. Re-save the population "
+                f"with save_population(path, data, targets, **params) using the params your UserDataset takes. "
+                f"Original error: {e}"
+            ) from e
+        self.population_size = len(self.population)
+        if not self._is_indexable(self.population):
+            raise ValueError("Population dataset is not indexable.")
+        logger.info(f"Loaded population dataset from {data_path}")
 
     def _load_model_class(self:Self) -> None:
         """Get the model class blueprint from the target module."""
@@ -151,50 +109,42 @@ class MIAHandler:
 
 
     def _load_target_metadata(self:Self) -> None:
-        """Get the target model metadata from the trained model metadata file."""
-        target_model_metadata_path = self.configs.target.target_folder
-        if target_model_metadata_path is None:
+        """Get the target model metadata from ``model_metadata.json``."""
+        target_folder = self.configs.target.target_folder
+        if target_folder is None:
             raise ValueError("Trained model metadata path not found in configs.")
+        self.target_model_metadata_path = str(Path(target_folder) / TARGET_METADATA_FILE)
+        check_legacy_sibling(self.target_model_metadata_path, "model_metadata.pkl")
         try:
-            self.target_model_metadata_path = f"{target_model_metadata_path}/model_metadata.pkl"
-            with open(self.target_model_metadata_path, "rb") as f:
-                target_model_metadata = joblib.load(f)
-
-                # check if the metadata is a schema or a dict, initate a schema
-                if not isinstance(target_model_metadata, BaseModel):
-                    self.target_model_metadata = MIAMetaDataSchema(**target_model_metadata.dict())
-                else:
-                    self.target_model_metadata = target_model_metadata
-
-                self.train_indices = self.target_model_metadata.train_indices
-                self.test_indices = self.target_model_metadata.test_indices
-
-            logger.info(f"Loaded target model metadata from {self.target_model_metadata_path}")
+            self.target_model_metadata = load_json(self.target_model_metadata_path, MIAMetaDataSchema)
         except FileNotFoundError as e:
             raise FileNotFoundError(f"Could not find the target model metadata at {self.target_model_metadata_path}") from e
+        self.train_indices = self.target_model_metadata.train_indices
+        self.test_indices = self.target_model_metadata.test_indices
+        logger.info(f"Loaded target model metadata from {self.target_model_metadata_path}")
 
     def _load_trained_target_model(self:Self) -> None:
-        """Get the trained target model."""
+        """Get the trained target model from ``target_model.pt`` (a state dict, loaded with ``weights_only=True``)."""
         model_path = self.configs.target.target_folder
         if model_path is None:
             raise ValueError("Trained model path not found in configs.")
-        self.model_path = f"{model_path}/target_model.pkl"
+        self.model_path = str(Path(model_path) / TARGET_MODEL_FILE)
+        check_legacy_sibling(self.model_path, "target_model.pkl")
         init_params = self.target_model_metadata.init_params
         try:
-            with open(self.model_path, "rb") as f:
-                state_dict = torch.load(f)
-            self.target_model = self.target_model_blueprint(**init_params)
-            try:
-                self.target_model.load_state_dict(state_dict)
-            except RuntimeError:
-                # State dict may come from a DP-SGD run where BatchNorm was replaced by GroupNorm.
-                # Use in-place BN→GN replacement to avoid pickle-based clone in ModuleValidator.fix().
-                _fix_bn_inplace(self.target_model)
-                self.target_model.load_state_dict(state_dict)
-                logger.info("Applied BN→GN fix to match DP-SGD state dict")
-            logger.info(f"Loaded target model from {model_path}")
+            state_dict = load_state_dict(self.model_path)
         except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the trained target model at {model_path}") from e
+            raise FileNotFoundError(f"Could not find the trained target model at {self.model_path}") from e
+        self.target_model = self.target_model_blueprint(**init_params)
+        try:
+            self.target_model.load_state_dict(state_dict)
+        except RuntimeError:
+            # State dict may come from a DP-SGD run where BatchNorm was replaced by GroupNorm.
+            # Use in-place BN→GN replacement to avoid the deepcopy-based clone in ModuleValidator.fix().
+            _fix_bn_inplace(self.target_model)
+            self.target_model.load_state_dict(state_dict)
+            logger.info("Applied BN→GN fix to match DP-SGD state dict")
+        logger.info(f"Loaded target model from {model_path}")
 
     def _load_criterion(self:Self) -> None:
         """Get the criterion for the target model."""

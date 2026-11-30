@@ -6,19 +6,16 @@
 import json
 import os
 
-import joblib
 import numpy as np
 import torch
-from pydantic import BaseModel
 from scipy.linalg import sqrtm
 from threadpoolctl import threadpool_limits
 from torch.utils.data import DataLoader
 from torchvision import models, transforms
 
 from leakpro.attacks.utils.generator_handler import GeneratorHandler
-from leakpro.input_handler.minv_handler import MINVHandler
+from leakpro.input_handler.minv_handler import MODEL_METADATA_FILE, MODEL_WEIGHTS_FILE, MINVHandler
 from leakpro.input_handler.user_imports import get_class_from_module, import_module_from_file
-from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.device import get_device
 from leakpro.utils.logger import logger
 from leakpro.utils.save_load import hash_config
@@ -90,36 +87,18 @@ class ImageMetrics:
         except Exception as e:
             raise ValueError(f"Failed to create the eval model blueprint from {model_class} in {module_path}") from e
 
-        """Get the eval model metadata from the trained model metadata file."""
+        """Get the eval model metadata and weights (model_metadata.json / target_model.pt)."""
         model_path = self.configs.eval_model.eval_folder
         if model_path is None:
             raise ValueError("Trained model metadata path not found in configs.")
-        try:
-            self.eval_model_metadata_path = f"{model_path}/model_metadata.pkl"
-            with open(self.eval_model_metadata_path, "rb") as f:
-                eval_model_metadata = joblib.load(f)
+        self.eval_model_metadata_path = f"{model_path}/{MODEL_METADATA_FILE}"
+        self.eval_model_metadata = MINVHandler._load_metadata(model_path, "eval")
+        logger.info(f"Loaded eval model metadata from {self.eval_model_metadata_path}")
 
-                # check if the metadata is a schema or a dict, initate a schema
-                if not isinstance(eval_model_metadata, BaseModel):
-                    self.eval_model_metadata = MIAMetaDataSchema(**eval_model_metadata)
-                else:
-                    self.eval_model_metadata = eval_model_metadata
-            logger.info(f"Loaded eval model metadata from {self.eval_model_metadata_path}")
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the eval model metadata at {self.eval_model_metadata_path}") from e
-
-        """Get the trained eval model."""
-        if model_path is None:
-            raise ValueError("Trained model path not found in configs.")
-        self.model_path = f"{model_path}/target_model.pkl"
-        init_params = self.eval_model_metadata.init_params
-        try:
-            with open(self.model_path, "rb") as f:
-                self.evaluation_model = self.eval_model_blueprint(**init_params)
-                self.evaluation_model.load_state_dict(torch.load(f))
-            logger.info(f"Loaded eval model from {model_path}")
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the trained eval model at {model_path}") from e
+        self.model_path = f"{model_path}/{MODEL_WEIGHTS_FILE}"
+        self.evaluation_model = self.eval_model_blueprint(**self.eval_model_metadata.init_params)
+        MINVHandler._load_weights(self.evaluation_model, model_path, "eval")
+        logger.info(f"Loaded eval model from {model_path}")
 
 
     def metric_scheduler(self) -> None:

@@ -15,14 +15,15 @@ from torch.utils.data import DataLoader
 
 from leakpro.attacks.attack_scheduler import AttackScheduler
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
-from leakpro.input_handler.mia_handler import MIAHandler
+from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL_FILE, MIAHandler
 from leakpro.input_handler.minv_handler import MINVHandler
 from leakpro.input_handler.modality_extensions.image_extension import ImageAugmentor
 from leakpro.reporting.report_handler import ReportHandler
 from leakpro.schemas import EvalOutput, LeakProConfig, MIAMetaDataSchema, TrainingOutput
 from leakpro.utils.conversion import dataloader_to_config, get_model_init_params, loss_to_config, optimizer_to_config
-from leakpro.utils.import_helper import Any, Self
+from leakpro.utils.import_helper import Any, Self, Union
 from leakpro.utils.logger import add_file_handler, logger
+from leakpro.utils.safe_io import save_json, save_state_dict
 
 modality_extensions = {"tabular": None,
                        "image":ImageAugmentor,
@@ -171,6 +172,27 @@ class LeakPro:
             train_result = train_result.metrics,
             test_result = test_result
         )
+
+    @staticmethod
+    def save_mia_metadata(metadata: MIAMetaDataSchema, folder: Union[str, Path]) -> Path:
+        """Write target metadata to ``<folder>/model_metadata.json``, the file ``target.target_folder`` points at.
+
+        Returns the path written. Metadata is plain JSON, so LeakPro reads it back without running code.
+        """
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / TARGET_METADATA_FILE
+        save_json(metadata, path)
+        return path
+
+    @staticmethod
+    def save_target_model(model: Module, folder: Union[str, Path]) -> Path:
+        """Write ``model.state_dict()`` to ``<folder>/target_model.pt`` (loaded with ``torch.load(weights_only=True)``)."""
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / TARGET_MODEL_FILE
+        save_state_dict(model.state_dict(), path)
+        return path
 
     def run_audit(self:Self, create_pdf: bool = False, use_optuna: bool = False) -> list[Any]:
         """Run the audit."""

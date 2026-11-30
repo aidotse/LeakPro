@@ -4,12 +4,11 @@
 #
 """Utility functions for the image handler tests."""
 import os
-import pickle
 
 import numpy as np
 import torch.nn.functional as F  # noqa: N812
 from dotmap import DotMap
-from torch import Tensor, flatten, long, nn, save, stack, tensor, optim
+from torch import Tensor, flatten, long, nn, stack, tensor, optim
 from torch.nn import Module
 from torch.utils.data import DataLoader
 from torchvision import transforms
@@ -19,6 +18,7 @@ from leakpro.utils.import_helper import Self
 from leakpro.schemas import MIAMetaDataSchema, EvalOutput, TrainingOutput
 from leakpro.tests.input_handler.image_input_handler import ImageInputHandler
 from leakpro import LeakPro
+from leakpro.utils.safe_io import load_population, save_population_from_dataset
 
 class ConvNet(Module):
     """Convolutional Neural Network model."""
@@ -62,8 +62,8 @@ def setup_image_test()->None:
     # ensure mock dataset is correct
     assert os.path.exists(dataset_path)
 
-    with open(dataset_path, "rb") as data_file:
-        dataset = pickle.load(data_file)  # noqa: S301
+    population = load_population(dataset_path)
+    dataset = ImageInputHandler.UserDataset(population.data, population.targets, **population.params)
 
     # Ensure the dataset has the correct size and shape
     assert len(dataset) == parameters.data_points
@@ -91,7 +91,7 @@ def create_mock_image_dataset() -> str:
     image_size = parameters.img_size  # CIFAR-10 image size
     num_classes = parameters.num_classes # CIFAR-10 has 10 classes
     images_per_class = parameters.images_per_class
-    dataset_name = "image_handler_dataset.pkl"
+    dataset_name = "image_handler_dataset.npz"
 
     transform = transforms.Compose([
         transforms.ToTensor(),
@@ -116,12 +116,11 @@ def create_mock_image_dataset() -> str:
     labels_tensor = tensor(labels, dtype=long)
     dataset = ImageInputHandler.UserDataset(images_tensor, labels_tensor)
 
-    # Save the dataset to a .pkg file
-    pkg_file_path = STORAGE_PATH + "/" + dataset_name
-    with open(pkg_file_path, "wb") as pkg_file:
-        pickle.dump(dataset, pkg_file)
+    # Save the population: data + targets arrays (+ the dataset's params) in a LeakPro .npz
+    population_path = STORAGE_PATH + "/" + dataset_name
+    save_population_from_dataset(population_path, dataset)
 
-    return pkg_file_path
+    return population_path
 
 def create_mock_model_and_metadata(dataset) -> str:
     """Creates a mock model and saves it to a file."""
@@ -132,9 +131,7 @@ def create_mock_model_and_metadata(dataset) -> str:
 
     # Create a mock model
     model = ConvNet()
-    model_path = parameters.target_folder + "/target_model.pkl"
-    with open(model_path, "wb") as f:
-        save(model.state_dict(), f)
+    model_path = str(LeakPro.save_target_model(model, parameters.target_folder))
 
     # Create metadata
     train_result = TrainingOutput(model= model, metrics = EvalOutput(accuracy=0.9, loss=0.1))
@@ -157,9 +154,6 @@ def create_mock_model_and_metadata(dataset) -> str:
     
     assert isinstance(meta_data, MIAMetaDataSchema)
     
-    metadata_path = parameters.target_folder + "/model_metadata.pkl"
-
-    with open(metadata_path, "wb") as f:
-        pickle.dump(meta_data, f)
+    metadata_path = str(LeakPro.save_mia_metadata(meta_data, parameters.target_folder))
 
     return model_path, metadata_path
