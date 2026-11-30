@@ -138,7 +138,8 @@ def _from_npz(path: Path) -> tuple[Any, Any, dict]:
             detail=(f"Could not read the .npz file: it must hold a data array ({', '.join(DATA_KEYS)}) and a "
                     f"target array ({', '.join(TARGET_KEYS)}) of the same length, without pickled objects."),
         ) from e
-    if not isinstance(population.data, (np.ndarray, torch.Tensor)) or population.data.dtype == object:
+    if any(not isinstance(a, (np.ndarray, torch.Tensor)) or a.dtype == object
+           for a in (population.data, population.targets)):
         raise HTTPException(status_code=400, detail="Ragged (variable-length) datasets are not supported by the webapp.")
     return population.data, population.targets, population.params
 

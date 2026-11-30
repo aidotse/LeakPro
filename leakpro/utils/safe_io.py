@@ -345,7 +345,11 @@ def save_state_dict(state_dict: Mapping[str, Any], path: PathLike) -> None:
         if isinstance(value, torch.Tensor):
             return value.detach().cpu()
         if isinstance(value, dict):  # dict and OrderedDict keep their type
-            return type(value)((k, _cpu(v)) for k, v in value.items())
+            out = type(value)((k, _cpu(v)) for k, v in value.items())
+            metadata = getattr(value, "_metadata", None)  # module versions of a state_dict()
+            if metadata is not None:
+                out._metadata = metadata
+            return out
         if isinstance(value, Mapping):
             return {k: _cpu(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
@@ -622,6 +626,10 @@ def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN
     arrays = header["arrays"]
     data = _decode_array("data", arrays["data"], npz)
     targets = _decode_array("targets", arrays["targets"], npz)
+    if data.ndim == 0 or targets.ndim == 0:
+        raise ValueError(f"'{path}': data and targets must be arrays, not scalars")
+    if len(data) != len(targets):
+        raise ValueError(f"'{path}': data has {len(data)} rows but targets has {len(targets)}")
     params = dict(header.get("params", {}))
     for name, meta in arrays.items():
         if name.startswith(_PARAM_PREFIX):

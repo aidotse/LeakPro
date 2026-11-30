@@ -46,9 +46,13 @@ try:
         meta_path = pathlib.Path(weights_path).parent / "model_metadata.json"
         if meta_path.exists():
             try:
-                init_params = json.loads(meta_path.read_text()).get("init_params") or {}
+                # Decode tagged entries (tensors, dtypes, torch.nn classes) the way MIAMetaDataSchema does,
+                # so the constructor gets the same arguments as in the audit.
+                from leakpro.utils.safe_io import normalize_param
+                init_params = normalize_param(
+                    json.loads(meta_path.read_text()).get("init_params") or {}, "init_params")
             except Exception:
-                pass
+                init_params = {}
 
     # --- Priority 2: auto-detect from state dict (no metadata yet) ---
     # weights_only=True only: a file holding anything but tensors is rejected, never unpickled.

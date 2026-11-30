@@ -224,16 +224,24 @@ class MIAHandler:
         modules.append(getattr(self, "target_module", None))
         if "<" not in qualname:  # lambdas and nested functions cannot be found by name
             for module in dict.fromkeys(m for m in modules if m is not None):
-                obj = module
+                obj, parent = module, None
                 for part in qualname.split("."):
-                    obj = getattr(obj, part, None)
+                    parent, obj = obj, getattr(obj, part, None)
                     if obj is None or isinstance(obj, types.ModuleType):
                         obj = None  # never walk from the user's module into modules it imports (os.system)
                         break
-                # Only a plain Python function under its own name: not a builtin, not an alias, and not a
-                # class (a callable-instance collate is recorded under its class name, and calling the class
-                # would construct a new object rather than collate a batch).
-                if inspect.isfunction(obj) and obj.__qualname__ == qualname:
+                # A function looked up on a class is only usable without an instance if it is a staticmethod;
+                # a bound method (dataset.collate) recorded by name resolves to the unbound function, which
+                # would receive the batch as ``self``.
+                if isinstance(parent, type) and obj is not None and not isinstance(
+                        inspect.getattr_static(parent, qualname.rsplit(".", 1)[-1], None), staticmethod):
+                    obj = None
+                # Only a plain Python function under its own name, defined in the user's module itself: not a
+                # builtin, not an alias, not a function the module merely imports (from subprocess import run),
+                # and not a class (a callable-instance collate is recorded under its class name, and calling
+                # the class would construct a new object rather than collate a batch).
+                if (inspect.isfunction(obj) and obj.__qualname__ == qualname
+                        and getattr(obj, "__module__", None) == module.__name__):
                     logger.info(f"Using collate_fn '{qualname}' from {module.__name__} (recorded as '{reference}').")
                     return obj
 

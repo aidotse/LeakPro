@@ -132,7 +132,9 @@ model's `__init__`. When metadata is loaded, only `torch.nn` modules are ever im
 (`data_loader.collate_fn`, e.g. `"my_utils:pad_batch"`). At audit time LeakPro uses, in order:
 
 1. a `collate_fn` on your input handler, e.g. `collate_fn = staticmethod(pad_batch)`;
-2. a function with that name in your handler's, `UserDataset`'s or target model's module.
+2. a function with that name *defined* in your handler's, `UserDataset`'s or target model's module (a
+   function those modules only import from elsewhere is not used; a method on a class only if it is a
+   `staticmethod`).
 
 If neither exists LeakPro logs a warning at startup and raises as soon as it needs to rebuild the
 training DataLoader (e.g. to train shadow models), instead of falling back to PyTorch's default collate.

@@ -19,8 +19,8 @@ class CelebADataHandler(AbstractInputHandler, role="data"):
             self.transform = transform
             self.indices = indices
             # LeakPro rebuilds the population as UserDataset(data, targets, **params), where params are
-            # the extras stored in the .npz. The webapp stores its own (feature_names, data_type), so
-            # accept and keep any extra keyword arguments.
+            # the extras stored in the uploaded .npz (the webapp keeps its own feature_names in a separate
+            # .meta.json, not in params). Accept and keep any extra keyword arguments.
             for key, value in kwargs.items():
                 setattr(self, key, value)
 
