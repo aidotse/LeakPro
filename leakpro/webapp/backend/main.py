@@ -674,17 +674,21 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
 
     required = ["train_indices", "test_indices", "optimizer", "criterion",
                 "data_loader", "epochs", "train_result", "test_result", "dataset"]
+    not_json = {"ok": False, "present_fields": [], "missing_fields": required,
+                "error": "The metadata file is not valid JSON. Upload model_metadata.json (LeakPro no longer "
+                         "reads model_metadata.pkl; see MIGRATING_FROM_PICKLE.md)."}
     try:
         load_json(meta_path, MIAMetaDataSchema)
         return {"ok": True, "present_fields": required, "missing_fields": []}
+    except UnicodeDecodeError:
+        # Binary content, e.g. an old pickled model_metadata.pkl: not even text.
+        return not_json
     except ValidationError as e:
         errors = e.errors()
-        # A file that is not JSON at all (e.g. an old model_metadata.pkl) fails with json_invalid and
-        # no field location: report that instead of "every field present, nothing missing".
+        # Text that is not JSON fails with json_invalid and no field location: report that instead of
+        # "every field present, nothing missing".
         if any(err.get("type") == "json_invalid" for err in errors):
-            return {"ok": False, "present_fields": [], "missing_fields": required,
-                    "error": "The metadata file is not valid JSON. Upload model_metadata.json (LeakPro no longer "
-                             "reads model_metadata.pkl; see MIGRATING_FROM_PICKLE.md)."}
+            return not_json
         problems = {str(err["loc"][0]) for err in errors if err.get("loc")}
         if not problems:  # only document-level errors (e.g. the top level is not an object)
             return {"ok": False, "present_fields": [], "missing_fields": required,
