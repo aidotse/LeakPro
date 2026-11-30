@@ -10,7 +10,9 @@ cd leakpro/webapp/frontend && npm install
 ```
 
 Build the population file first by running the data cells of `../cifar_main.ipynb`. They write
-`examples/mia/cifar/data/cifar10.pkl`.
+`examples/mia/cifar/data/cifar10.npz` with `leakpro.utils.safe_io.save_population`: the `data`
+(N x 3 x 32 x 32 images in [0, 1]) and `targets` arrays, plus the per-channel `mean`/`std` the
+dataset normalizes with.
 
 ## Running
 
@@ -35,16 +37,30 @@ Open the URL npm prints (usually `http://localhost:5173`).
 
 | File | Step | Required |
 |------|------|----------|
-| `../cifar_data_handler.py` | Step 1: Dataset | **Mandatory.** The notebook's data handler; tells the webapp how to load `cifar10.pkl` |
-| `cifar_model_architecture.py` | Step 2: Architecture | Optional. WideResNet-28-2, the model `cifar_main.ipynb` audits; skip to use the default ResNet-18 |
-| `cifar_model_handler.py` | Step 2: Architecture | Optional. Training loop with a cosine LR schedule for both standard and DP-SGD training; skip to use the built-in default |
+| `../data/cifar10.npz` | Step 1: Load Dataset | **Mandatory.** The population built by the notebook (see Setup) |
+| `../cifar_data_handler.py` | Step 1: Load Dataset | **Mandatory.** The notebook's data handler; its `UserDataset` is rebuilt from the `.npz` arrays |
+| `cifar_model_architecture.py` | Step 3: Architecture & Training | Optional. WideResNet-28-2, the model `cifar_main.ipynb` audits; skip to use the default ResNet-18 |
+| `cifar_model_handler.py` | Step 3: Architecture & Training | Optional. Training loop with a cosine LR schedule for both standard and DP-SGD training; skip to use the built-in default |
 
-Upload the data handler unchanged. `cifar10.pkl` pickles instances of
-`cifar_data_handler.CifarDataHandler.UserDataset`, and the webapp registers the uploaded file under a
-module name derived from the class name (`CifarDataHandler` -> `cifar_data_handler`), so the pickle
-only loads while the class keeps that name.
+### What to upload
 
-For Step 2, use the files in this folder rather than `../target_model_class.py` and
+- **Dataset (Step 1).** Upload `cifar10.npz`, or give its absolute path on the server. The webapp
+  reads `.npz` files with `allow_pickle=False`; pickled datasets (`.pkl`) are refused. It keeps the
+  `data` and `targets` arrays and rebuilds the population as `CifarDataHandler.UserDataset(data,
+  targets, ...)` from the uploaded `cifar_data_handler.py`, which computes the per-channel
+  `mean`/`std` from the population when they are not passed in (the same values the notebook
+  stores). Upload the data handler unchanged.
+- **A model trained outside the webapp (Step 4, "I have a trained model to upload").** Upload the
+  weights as `target_model.pt`, the `state_dict` written by `LeakPro.save_target_model(model,
+  folder)` (the webapp loads it with `torch.load(..., weights_only=True)`, so a pickled whole
+  `nn.Module` is rejected), and `model_metadata.json`, written by
+  `LeakPro.save_mia_metadata(metadata, folder)` (train/test indices, optimizer, criterion and
+  results as plain JSON). The weights must match the architecture file uploaded in Step 3.
+- **DP-SGD.** When you train with DP-SGD in the webapp, it writes the privacy settings to
+  `dpsgd_config.json` in the model's folder and passes that path to `cifar_model_handler.py` as
+  `dpsgd_metadata_path`; the handler reads it with `json.load`.
+
+For Step 3, use the files in this folder rather than `../target_model_class.py` and
 `../cifar_model_handler.py`:
 
 - The webapp trains the first `nn.Module` subclass in the architecture file's namespace and

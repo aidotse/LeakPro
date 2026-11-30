@@ -52,7 +52,7 @@ target:
   model_class: "AdultNet" 
   # Data paths
   target_folder: "./target"
-  data_path: "./data/adult_data.pkl"
+  data_path: "./data/adult_data.npz"
 
 shadow_model:
   

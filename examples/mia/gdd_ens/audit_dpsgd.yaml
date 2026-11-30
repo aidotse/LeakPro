@@ -28,8 +28,8 @@ target:
   module_path: "utils/gdd_model.py"
   model_class: "GddMLP"
   target_folder: "./target_dpsgd"
-  data_path: "./data/gdd_ens.pkl"
-  dpsgd_path: "./target_dpsgd/dpsgd_dic.pkl"
+  data_path: "./data/gdd_ens.npz"
+  dpsgd_path: "./target_dpsgd/dpsgd_config.json"
 
 shadow_model:
 

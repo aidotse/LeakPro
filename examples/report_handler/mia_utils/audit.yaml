@@ -27,7 +27,7 @@ audit:  # Configurations for auditing
       mia_classifier_epochs: 100
     HSJ:
       attack_data_fraction: 0.01  # Fraction of the auxilary dataset to use for this attack
-      target_metadata_path: "./target/model_metadata.pkl"
+      target_metadata_path: "./target/model_metadata.json"
       num_iterations: 2 # Number of iterations for the optimization
       initial_num_evals: 100 # Number of evaluations for number of random vecotr to estimate the gradient
       max_num_evals: 10000 # Maximum number of evaluations
@@ -48,7 +48,7 @@ target:
   model_class: "ResNet18" 
   # Data paths
   target_folder: "./target"
-  data_path: "./data/cifar10.pkl"
+  data_path: "./data/cifar10.npz"
 
 shadow_model:
   

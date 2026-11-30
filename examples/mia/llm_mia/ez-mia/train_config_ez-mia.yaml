@@ -75,4 +75,4 @@ data:
   n_validation: 500           # disjoint from n_members/n_nonmembers -- used only for load_best_checkpoint_at_end's
                               # epoch selection, never scored. Matches the paper's own reference code (which draws
                               # a genuinely separate 500-sequence validation pool, not the audit non-members).
-  data_path: ./data/wikitext_gpt2_128_pool140k.pkl   # new name: the old consecutive-chunk pkl must not be reused
+  data_path: ./data/wikitext_gpt2_128_pool140k.npz   # new name: the old consecutive-chunk population must not be reused

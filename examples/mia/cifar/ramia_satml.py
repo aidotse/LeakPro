@@ -7,13 +7,12 @@ import yaml
 import numpy as np
 from torchvision.datasets import CIFAR10, CIFAR100
 from torch import cat, tensor
-import pickle
-from torch import save, optim, nn
+from torch import optim, nn
 from target_model_class import WideResNet
 from leakpro import LeakPro
 from cifar_data_handler import CifarDataHandler
 from cifar_model_handler import CifarModelHandler
-import pickle
+from leakpro.utils.safe_io import save_json, save_population
 import matplotlib.pyplot as plt
 import csv
 
@@ -49,12 +48,14 @@ def prepare_cifar_data(dataset_name):
 
     assert len(population_dataset) == 60000, "Population dataset should have 60000 samples"
 
-    # Store the population dataset to be used by LeakPro
-    file_path =  "data/"+ dataset_name + ".pkl"
+    # Save the population for LeakPro: two arrays plus the UserDataset's constructor params (the
+    # per-channel mean/std it normalizes with). LeakPro rebuilds it as
+    # CifarDataHandler.UserDataset(data, targets, mean=..., std=...).
+    file_path = "data/" + dataset_name + ".npz"
     if not os.path.exists(file_path):
-        with open(file_path, "wb") as file:
-            pickle.dump(population_dataset, file)
-            print(f"Save data to {file_path}")
+        save_population(file_path, data=population_dataset.data, targets=population_dataset.targets,
+                        mean=population_dataset.mean, std=population_dataset.std)
+        print(f"Save data to {file_path}")
     return data, targets
             
 def get_datasets(train_config, data, targets, seed=0):
@@ -127,8 +128,8 @@ def train_target_model(train_config, train_loader, test_loader, train_indices, t
     # Store the model and metadata
     model = train_result.model
     model.to("cpu")
-    with open(train_config["run"]["log_dir"]+"/target_model.pkl", "wb") as f:
-        save(model.state_dict(), f)
+    # Weights as a state dict: <log_dir>/target_model.pt
+    LeakPro.save_target_model(model, train_config["run"]["log_dir"])
 
     # Create metadata to be used by LeakPro
     from leakpro import LeakPro
@@ -142,8 +143,8 @@ def train_target_model(train_config, train_loader, test_loader, train_indices, t
                                         test_indices = test_indices,
                                         dataset_name = dataset_name)
 
-    with open("target/model_metadata.pkl", "wb") as f:
-        pickle.dump(meta_data, f)
+    # Metadata as JSON: <log_dir>/model_metadata.json
+    LeakPro.save_mia_metadata(meta_data, train_config["run"]["log_dir"])
     
     return meta_data
 
@@ -271,9 +272,9 @@ for res_id, metrics in mia_results.items():
     }
 
 # Save the results
-with open("mia_results.pkl", "wb") as f:
-    pickle.dump(mia_averages, f)
-    print(f"Saved results to mia_results.pkl")
+# Saved as JSON (arrays become lists).
+save_json(mia_averages, "mia_results.json")
+print("Saved results to mia_results.json")
         
 
 import textwrap

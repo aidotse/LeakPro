@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import os
-import pickle
 from typing import Optional, Self
 
 import numpy as np
@@ -21,6 +20,7 @@ from opacus.accountants.utils import get_noise_multiplier
 from leakpro import AbstractInputHandler
 from leakpro.schemas import TrainingOutput, EvalOutput
 from leakpro.utils.device import get_device, mark_step
+from leakpro.utils.safe_io import load_json
 from mimic_data_handler import MIMICUserDataset
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
@@ -154,8 +154,8 @@ class GRUHandler(BaseMIMICHandler):
 
         if resolved_dpsgd_path is not None:
             print("Training with DP-SGD...")
-            with open(resolved_dpsgd_path, "rb") as f:
-                config = pickle.load(f)
+            # DP-SGD settings are plain JSON (dpsgd_config.json), written by the notebook with save_json.
+            config = load_json(resolved_dpsgd_path)
 
             sample_rate = 1 / len(dataloader)
             noise_multiplier = get_noise_multiplier(

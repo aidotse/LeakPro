@@ -38,7 +38,7 @@ target:
   module_path: "utils/gdd_ensemble.py"
   model_class: "GddEnsemble"
   target_folder: "./target_ensemble"
-  data_path: "./data/gdd_ens_ensemble.pkl"
+  data_path: "./data/gdd_ens_ensemble.npz"
 
 shadow_model:
 

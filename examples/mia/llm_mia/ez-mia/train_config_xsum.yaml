@@ -62,4 +62,4 @@ data:
   n_validation: 500           # disjoint from n_members/n_nonmembers -- used only for load_best_checkpoint_at_end's
                               # epoch selection, never scored. Matches the paper's own reference code (which draws
                               # a genuinely separate 500-sequence validation pool, not the audit non-members).
-  data_path: ./data/xsum_gpt2_128.pkl   # separate from wikitext_gpt2_128.pkl -- does not conflict
+  data_path: ./data/xsum_gpt2_128.npz   # separate from wikitext_gpt2_128.npz -- does not conflict

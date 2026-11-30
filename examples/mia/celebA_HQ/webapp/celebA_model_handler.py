@@ -1,10 +1,11 @@
 """CelebA-HQ training handler — upload this as handler.py in Step 2.
 
 Provides train() and eval() for face identity classification.
-Works with both standard training and DP-SGD (pass dpsgd_metadata_path to activate).
+Works with both standard training and DP-SGD (pass dpsgd_metadata_path, the path of a
+dpsgd_config.json, to activate).
 """
+import json
 import os
-import pickle
 
 import torch
 from torch import no_grad, optim
@@ -161,8 +162,9 @@ def _train_dpsgd(dataloader, model, criterion, optimizer, epochs,
 
     if not os.path.exists(dpsgd_metadata_path):
         raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_metadata_path}")
-    with open(dpsgd_metadata_path, "rb") as f:
-        cfg = pickle.load(f)
+    # dpsgd_config.json, a plain JSON dict the webapp writes for this job.
+    with open(dpsgd_metadata_path, encoding="utf-8") as f:
+        cfg = json.load(f)
 
     sample_rate = 1 / len(dataloader)
     _accountant = cfg.get("accountant", "prv")

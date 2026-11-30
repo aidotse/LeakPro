@@ -4,8 +4,8 @@
 #
 """Input handler for CIFAR experiments with optional DP-SGD training."""
 
+import json
 import os
-import pickle
 from pathlib import Path
 
 from opacus import PrivacyEngine
@@ -32,7 +32,7 @@ def _resolve_dpsgd_metadata_path(configs, explicit_path: str | None = None) -> s
     Resolution order:
     1. Explicit function argument.
     2. `target.dpsgd_path` from config.
-    3. `target.target_folder/dpsgd_dic.pkl` fallback.
+    3. `target.target_folder/dpsgd_config.json` fallback.
     """
     if explicit_path:
         return explicit_path
@@ -45,11 +45,11 @@ def _resolve_dpsgd_metadata_path(configs, explicit_path: str | None = None) -> s
 
         target_folder = getattr(target_cfg, "target_folder", None)
         if target_folder:
-            return str(Path(target_folder) / "dpsgd_dic.pkl")
+            return str(Path(target_folder) / "dpsgd_config.json")
 
     raise FileNotFoundError(
         "DP-SGD is enabled, but no DP-SGD metadata path could be resolved. "
-        "Set `target.dpsgd_path`, or place `dpsgd_dic.pkl` inside `target.target_folder`."
+        "Set `target.dpsgd_path`, or place `dpsgd_config.json` inside `target.target_folder`."
     )
 
 
@@ -288,7 +288,7 @@ def dpsgd(
         model: torch.nn.Module = None,
         optimizer: optim.Optimizer = None,
         dataloader: DataLoader = None,
-        dpsgd_path: str = "./target_dpsgd/dpsgd_dic.pkl",
+        dpsgd_path: str = "./target_dpsgd/dpsgd_config.json",
     ) -> None:
     """Set the model, optimizer and dataset using DPsgd."""
 
@@ -299,9 +299,9 @@ def dpsgd(
 
     # Check if the file exists
     if os.path.exists(dpsgd_path):
-        # Open and read the pickle file
-        with open(dpsgd_path, "rb") as file:
-            privacy_engine_dict = pickle.load(file)
+        # Read the DP-SGD config (a JSON dict)
+        with open(dpsgd_path, encoding="utf-8") as file:
+            privacy_engine_dict = json.load(file)
         logger.info(f"DP-SGD config loaded from {dpsgd_path}: {privacy_engine_dict}")
     else:
         raise Exception(f"File not found at: {dpsgd_path}")

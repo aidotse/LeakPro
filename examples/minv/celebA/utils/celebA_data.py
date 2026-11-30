@@ -9,8 +9,9 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Subset, Dataset
 from torchvision import datasets, transforms
-import pickle
 from torch import cat
+
+from leakpro.utils.safe_io import load_population, save_population
 
 
 class celebADataset(Dataset):
@@ -105,17 +106,18 @@ def get_celebA_train_test_loader(train_config):
     train_fraction = train_config["data"]["f_train"]
     test_fraction = train_config["data"]["f_test"]
     batch_size = train_config["train"]["batch_size"]
-    data_dir =  train_config["data"]["data_dir"] + "/celebA_private_data.pkl"
+    data_path = train_config["data"]["data_dir"] + "/celebA_private_data.npz"  # audit.yaml target.data_path
 
-    if not os.path.exists(data_dir):
+    if not os.path.exists(data_path):
         population_dataset = celebADataset.from_celebA(config=train_config, subfolder='private')
-        with open(data_dir, "wb") as file:
-            pickle.dump(population_dataset, file)
-            print(f"Save data to {data_dir}")
+        # Save the private population for LeakPro: images (N, 3, 64, 64) float32 and identity labels (N,).
+        # celebADataset has no other constructor params to store (transform is None).
+        save_population(data_path, data=population_dataset.x, targets=population_dataset.y)
+        print(f"Save data to {data_path}")
     else:
-        with open(data_dir, "rb") as file:
-            population_dataset = pickle.load(file)
-            print(f"Load data from {data_dir}")
+        pop = load_population(data_path)
+        population_dataset = celebADataset(pop.data, pop.targets)
+        print(f"Load data from {data_path}")
     
     dataset_size = len(population_dataset)
     train_size = int(train_fraction * dataset_size)
@@ -140,17 +142,18 @@ def get_celebA_train_test_loader(train_config):
 def get_celebA_publicloader(train_config):
     """This function returns the data loader for the public CelebA dataset."""
     batch_size = train_config["train"]["batch_size"]
-    data_dir =  train_config["data"]["data_dir"] + "/celebA_public_data.pkl"
+    data_path = train_config["data"]["data_dir"] + "/celebA_public_data.npz"  # audit.yaml target.public_data_path
 
-    if not os.path.exists(data_dir):
+    if not os.path.exists(data_path):
         population_dataset = celebADataset.from_celebA(config=train_config, subfolder='public')
-        with open(data_dir, "wb") as file:
-            pickle.dump(population_dataset, file)
-            print(f"Save data to {data_dir}")
+        # Save the public dataset for LeakPro: images (N, 3, 64, 64) float32 and identity labels (N,).
+        # celebADataset has no other constructor params to store (transform is None).
+        save_population(data_path, data=population_dataset.x, targets=population_dataset.y)
+        print(f"Save data to {data_path}")
     else:
-        with open(data_dir, "rb") as file:
-            population_dataset = pickle.load(file)
-            print(f"Load data from {data_dir}")
+        pop = load_population(data_path)
+        population_dataset = celebADataset(pop.data, pop.targets)
+        print(f"Load data from {data_path}")
 
     return DataLoader(population_dataset, batch_size=batch_size, shuffle=False)
 

@@ -35,7 +35,7 @@ target:
   # If you instead used import_external_target.py, point these at whatever --out-dir/--data-path
   # you passed it there.
   target_folder: ./target_pythia_full   # use run_audit.py --target ./target_pythia_lora to audit the LoRA target instead
-  data_path: ./data/pythia_cosmopedia_khanacademy_512.pkl
+  data_path: ./data/pythia_cosmopedia_khanacademy_512.npz
 
 shadow_model:
 

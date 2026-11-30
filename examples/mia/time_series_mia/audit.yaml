@@ -53,7 +53,7 @@ target:
   model_class: "NHiTS"
   # Data paths
   target_folder: "./target"
-  data_path: "data/ELD.pkl"
+  data_path: "data/ELD.npz"
 
 shadow_model:
 

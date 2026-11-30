@@ -8,9 +8,16 @@ Usage:
 object-dtype NumPy array of 1-D int64 arrays (variable length). It must be an array, not a list:
 ``MIAHandler.get_dataset`` indexes it with a NumPy index array.
 
+The population is written with ``leakpro.utils.safe_io.save_population(path, data=ids, targets=ids,
+pad_token_id=...)``. A fixed-length tensor is stored as one array and loads back as a tensor; ragged ids
+are stored flat with offsets and ``load_population`` returns them as an object-dtype array of 1-D int64
+arrays again, so both shapes above survive the round trip. LeakPro rebuilds the dataset as
+``UserDataset(pop.data, pop.targets, **pop.params)``.
+
 The tokenizer is deliberately *not* stored on the dataset. ``UserDataset.return_params()`` forwards
-every non-data attribute into the population pickle and back through ``get_dataset``, so a tokenizer
-object here would be pickled along with the population. Tokenise once in ``prepare_target.py``.
+every non-data attribute into the population file and back through ``get_dataset``, and that file only
+holds arrays, numbers, strings, lists and dicts: a tokenizer object would be refused
+(``UnsupportedPopulationError``). Tokenise once in ``prepare_target.py``.
 """
 
 import numpy as np

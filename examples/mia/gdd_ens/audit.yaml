@@ -24,7 +24,7 @@ target:
   module_path: "utils/gdd_model.py"
   model_class: "GddMLP"
   target_folder: "./target"
-  data_path: "./data/gdd_ens.pkl"
+  data_path: "./data/gdd_ens.npz"
 
 shadow_model:
 

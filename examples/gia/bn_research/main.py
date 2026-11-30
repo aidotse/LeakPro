@@ -14,6 +14,7 @@ from leakpro.attacks.gia_attacks.invertinggradients import InvertingConfig, Inve
 from leakpro.fl_utils.gia_train import train_nostep
 from leakpro.run import run_gia_attack
 from leakpro.schemas import OptunaConfig
+from leakpro.utils.safe_io import load_state_dict
 from leakpro.utils.seed import seed_everything
 from model import ResNet, BasicBlock
 import torch
@@ -32,7 +33,7 @@ if __name__ == "__main__":
     pre_train_epochs = 10
     model_path = "model_epochs_" + str(pre_train_epochs) + ".pth"
     if os.path.exists(model_path):
-        model.load_state_dict(torch.load(model_path))
+        model.load_state_dict(load_state_dict(model_path))  # torch.load(weights_only=True)
         print(f"Model loaded from {model_path}")
     else:
         print("No saved model found. Training from scratch...")

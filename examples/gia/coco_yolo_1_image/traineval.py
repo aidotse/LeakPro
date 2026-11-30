@@ -9,6 +9,8 @@ import time
 import torchvision
 from model import ComputeLoss, wh2xy
 
+from leakpro.utils.safe_io import save_state_dict
+
 def smooth(y, f=0.05):
     # Box filter of fraction f
     nf = round(len(y) * f * 2) // 2 + 1  # number of filter elements (must be odd)
@@ -437,13 +439,15 @@ def test_train(model, loader, loader_test, save = True, epochs=300):
             print("Saving weights")
             # Ensure the directory exists
             os.makedirs('./weights', exist_ok=True)
-            # Save model
-            ckpt = {'model': deepcopy(ema.ema).half()}
+            # Save the EMA weights as a (half-precision) state dict, not a pickled nn.Module. Load with
+            # model.load_state_dict(leakpro.utils.safe_io.load_state_dict('./weights/best.pt'))
+            # after building the same architecture (and model.half() if you want to keep fp16).
+            ckpt = deepcopy(ema.ema).half().state_dict()
 
             # Save last, best and delete
-            torch.save(ckpt, './weights/last.pt')
+            save_state_dict(ckpt, './weights/last.pt')
             if best == last[1]:
-                torch.save(ckpt, './weights/best.pt')
+                save_state_dict(ckpt, './weights/best.pt')
             del ckpt
         else:
             print("Not saving weights")

@@ -27,8 +27,8 @@ target:
   model_class: "ResNet18_DPsgd" 
   target_folder: "./target_dpsgd"
   # Data paths
-  data_path: "./data/cifar10.pkl"
-  dpsgd_path: "./target_dpsgd/dpsgd_dic.pkl"
+  data_path: "./data/cifar10.npz"
+  dpsgd_path: "./target_dpsgd/dpsgd_config.json"
 
 shadow_model:
   # module_path: "./target_model_class.py"
