@@ -124,3 +124,11 @@ lint.ignore = [
   "F811" # redefinition of function
 ]
 
+# LeakPro never reads or writes pickle: use leakpro.utils.safe_io. leakpro/tests/test_no_pickle.py
+# enforces the same (plus torch.load(weights_only=True)) across library, webapp, tests and examples.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pickle".msg = "Unpickling runs code; use leakpro.utils.safe_io (npz / JSON / weights_only state dicts)."
+"dill".msg = "Unpickling runs code; use leakpro.utils.safe_io."
+"cloudpickle".msg = "Unpickling runs code; use leakpro.utils.safe_io."
+"joblib.load".msg = "joblib.load unpickles; use leakpro.utils.safe_io. (joblib.Parallel is fine.)"
+"joblib.dump".msg = "joblib.dump writes pickle; use leakpro.utils.safe_io. (joblib.Parallel is fine.)"
