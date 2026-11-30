@@ -4,6 +4,7 @@
 #
 """Tests for leakpro.utils.safe_io: every on-disk format loads without running code."""
 
+import json
 import os
 import zipfile
 from collections import OrderedDict
@@ -173,6 +174,9 @@ def test_save_population_from_dataset_uses_return_params(tmp_path: Path) -> None
     (np.array([{"a": 1}, {"b": 2}], dtype=object), {}, "'data'"),
     (np.ones((2, 2), dtype=object), {}, "'data'"),
     (torch.ones(2, 2, dtype=torch.bfloat16), {}, "bfloat16"),
+    ([torch.ones(3, dtype=torch.bfloat16), torch.ones(5, dtype=torch.bfloat16)], {}, "bfloat16.*cast to float32"),
+    (np.ones((2, 2)), {"labels": [np.bytes_(b"a")]}, r"param 'labels'\[0\]"),
+    (np.ones((2, 2)), {"z": {"c": np.complex128(1 + 2j)}}, r"param 'z'\['c'\]"),
 ])
 def test_unrepresentable_population_is_rejected(tmp_path: Path, data, params, match) -> None:  # noqa: ANN001
     path = tmp_path / "p.npz"
@@ -363,9 +367,92 @@ def test_mia_metadata_json_roundtrip(tmp_path: Path) -> None:
 
 def test_metadata_rejects_non_json_values() -> None:
     with pytest.raises(ValueError, match="not JSON-representable"):
-        _metadata(init_params={"activation": nn.ReLU()})
+        _metadata(init_params={"activation": nn.ReLU()})  # a module instance, not a class
     with pytest.raises(ValueError, match="not JSON-representable"):
-        DataLoaderConfig(params={"collate_fn": len})
+        _metadata(init_params={"x": object()})
+    with pytest.raises(ValueError, match="cannot be stored in metadata"):
+        _metadata(init_params={"x": torch.tensor([1j])})
+
+
+def test_metadata_roundtrips_tensors_dtypes_devices_and_torch_nn_objects(tmp_path: Path) -> None:
+    weight = torch.tensor([1.0, 5.0])
+    meta = _metadata(
+        criterion=LossConfig(name="CrossEntropyLoss", params={"weight": weight, "reduction": "mean"}),
+        init_params={"act": nn.ReLU, "fn": nn.functional.relu, "dtype": torch.float64, "device": torch.device("cpu"),
+                     "empty": torch.zeros(0, 3), "half": torch.ones(2, dtype=torch.bfloat16)})
+    path = tmp_path / "model_metadata.json"
+    save_json(meta, path)
+    loaded = load_json(path, MIAMetaDataSchema)
+
+    assert torch.equal(loaded.criterion.params["weight"], weight)
+    # The reloaded params rebuild a working loss (a list here would fail at the first forward pass).
+    nn.CrossEntropyLoss(**loaded.criterion.params)(torch.randn(3, 2), torch.tensor([0, 1, 1]))
+    params = loaded.init_params
+    assert params["act"] is nn.ReLU and params["fn"] is nn.functional.relu
+    assert params["dtype"] is torch.float64 and params["device"] == torch.device("cpu")
+    assert params["empty"].shape == (0, 3) and params["half"].dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("path", [
+    "os:system",                             # outside torch.nn: never imported
+    "torch.serialization:load",
+    "torch.nn.functional:torch.load",        # reached through a re-export
+    "torch.nn.functional:__builtins__",
+])
+def test_metadata_refuses_forged_object_references(path: str) -> None:
+    text = _metadata().model_dump_json().replace(
+        '"num_classes":10', '"num_classes":' + json.dumps({"__leakpro_type__": "torch_object", "path": path}))
+    assert path in text
+    with pytest.raises(ValueError, match="not a torch.nn class or function|cannot find"):
+        MIAMetaDataSchema.model_validate_json(text)
+
+
+def test_metadata_nan_and_inf_survive_a_roundtrip(tmp_path: Path) -> None:
+    """A diverged run's loss must be readable again, not written as null and rejected on load."""
+    meta = _metadata(train_result=EvalOutput(accuracy=0.1, loss=float("-inf")),
+                     test_result=EvalOutput(accuracy=0.1, loss=float("nan"), extra={"hist": [float("inf")]}))
+    path = tmp_path / "model_metadata.json"
+    save_json(meta, path)
+    loaded = load_json(path, MIAMetaDataSchema)
+    assert np.isnan(loaded.test_result.loss) and loaded.train_result.loss == -np.inf
+    assert loaded.test_result.extra["hist"] == [np.inf]
+
+    shadow = ShadowModelTrainingSchema(
+        init_params={}, train_indices=[1], num_train=1, optimizer="sgd", criterion="crossentropyloss", epochs=1,
+        train_result=EvalOutput(accuracy=0.0, loss=float("nan")), test_result=EvalOutput(accuracy=0.0, loss=np.inf),
+        model_class="Net", target_model_hash="abc")
+    save_json(shadow, tmp_path / "metadata_0.json")
+    assert load_json(tmp_path / "metadata_0.json", ShadowModelTrainingSchema).test_result.loss == np.inf
+
+
+def _unpickled_like(meta: MIAMetaDataSchema, dataloader_params: dict) -> MIAMetaDataSchema:
+    """Mimic an object unpickled from an older LeakPro: fields set without validation, no collate_fn field."""
+    loader = DataLoaderConfig.model_construct(params=dataloader_params)
+    loader.__dict__.pop("collate_fn", None)
+    object.__setattr__(meta, "__dict__", {**meta.__dict__, "data_loader": loader})
+    return meta
+
+
+def _custom_collate(batch: list) -> list:
+    return batch
+
+
+def test_save_mia_metadata_converts_old_unpickled_metadata(tmp_path: Path) -> None:
+    """The MIGRATING_FROM_PICKLE.md recipe: joblib.load(...) then LeakPro.save_mia_metadata(old, folder)."""
+    from torch.utils.data._utils.collate import default_collate
+
+    from leakpro import LeakPro
+
+    old = _unpickled_like(_metadata(), {"batch_size": 8, "shuffle": True, "collate_fn": default_collate,
+                                        "generator": torch.Generator(), "worker_init_fn": None})
+    loaded = load_json(LeakPro.save_mia_metadata(old, tmp_path / "default"), MIAMetaDataSchema)
+    assert loaded.data_loader.params == {"batch_size": 8, "shuffle": True}
+    assert loaded.data_loader.collate_fn is None
+
+    old = _unpickled_like(_metadata(), {"batch_size": 8, "collate_fn": _custom_collate})
+    loaded = load_json(LeakPro.save_mia_metadata(old, tmp_path / "custom"), MIAMetaDataSchema)
+    assert loaded.data_loader.collate_fn == f"{__name__}:_custom_collate"
+    assert "collate_fn" not in loaded.data_loader.params
 
 
 def test_shadow_model_metadata_json_roundtrip(tmp_path: Path) -> None:
@@ -385,6 +472,9 @@ def test_dict_json_roundtrip_and_rejection(tmp_path: Path) -> None:
     assert load_json(path) == {"target_epsilon": 3.5, "sample_rate": 0.01, "virtual_batch_size": 16}
     with pytest.raises(ValueError, match="not JSON-representable"):
         save_json({"x": object()}, tmp_path / "bad.json")
+    for bad in (np.array([b"a", b"b"]), np.array([1 + 2j]), torch.tensor([1j])):
+        with pytest.raises(ValueError, match=r"json\['x'\].*not JSON-representable"):
+            save_json({"x": bad}, tmp_path / "bad.json")
 
 
 def test_dataloader_to_config_drops_runtime_objects() -> None:
@@ -393,8 +483,76 @@ def test_dataloader_to_config_drops_runtime_objects() -> None:
     params = dataloader_to_config(torch.utils.data.DataLoader(ds, batch_size=2, shuffle=True)).params
     assert "collate_fn" not in params and "generator" not in params
     assert params["batch_size"] == 2 and params["shuffle"] is True
-    params = dataloader_to_config(torch.utils.data.DataLoader(ds, batch_size=2, collate_fn=lambda b: b)).params
-    assert "collate_fn" not in params
+    assert dataloader_to_config(torch.utils.data.DataLoader(ds, batch_size=2)).collate_fn is None
+    config = dataloader_to_config(torch.utils.data.DataLoader(ds, batch_size=2, collate_fn=_custom_collate))
+    assert "collate_fn" not in config.params
+    assert config.collate_fn == f"{__name__}:_custom_collate"
+
+
+class _CollateDataset(torch.utils.data.Dataset):
+    pass
+
+
+def _bare_mia_handler() -> "MIAHandler":  # noqa: F821
+    from leakpro.input_handler.mia_handler import MIAHandler
+
+    handler = MIAHandler.__new__(MIAHandler)
+    handler.UserDataset = _CollateDataset
+    return handler
+
+
+def test_collate_fn_from_handler_wins() -> None:
+    class Handler:
+        collate_fn = staticmethod(_custom_collate)
+
+    class MethodHandler:
+        def collate_fn(self, batch: list) -> tuple:  # noqa: ANN101
+            return self, batch
+
+    handler = _bare_mia_handler()
+    assert handler._resolve_collate_fn("elsewhere:other", (Handler, None)) is _custom_collate
+    bound = handler._resolve_collate_fn(None, (MethodHandler,))
+    assert bound([1]) == (handler, [1])  # bound to the MIAHandler like the other handler methods
+
+
+def test_collate_fn_found_by_name_in_user_modules_only() -> None:
+    class Handler:  # defined in this test module, so the module is searched
+        pass
+
+    handler = _bare_mia_handler()
+    assert handler._resolve_collate_fn("train_script:_custom_collate", (Handler,)) is _custom_collate
+    assert handler._resolve_collate_fn(None, (Handler,)) is None
+    # A name from a module that is not the user's is not looked up there (os.system is never returned).
+    with pytest.raises(ValueError, match="cannot find it"):
+        handler._resolve_collate_fn("os:system", (Handler,))
+    with pytest.raises(ValueError, match="cannot find it"):  # this module imports os; no walking into it
+        handler._resolve_collate_fn("x:os.system", (Handler,))
+    with pytest.raises(ValueError, match="cannot find it"):  # a Python function, but reached via a module
+        handler._resolve_collate_fn("x:os.path.join", (Handler,))
+    with pytest.raises(ValueError, match="staticmethod"):
+        handler._resolve_collate_fn("train:<lambda>", (Handler,))
+    with pytest.raises(ValueError, match="cannot find it"):  # classes are not used as collate functions
+        handler._resolve_collate_fn("train:_CollateDataset", (Handler,))
+
+
+def test_get_dataloader_uses_resolved_collate_fn() -> None:
+    handler = _bare_mia_handler()
+    handler.dataloader_config = DataLoaderConfig(params={"batch_size": 2, "shuffle": False})
+    handler.collate_fn = _custom_collate
+    handler.get_dataset = lambda *_args, **_kwargs: [torch.zeros(1), torch.zeros(3)]  # ragged
+    batch = next(iter(handler.get_dataloader(np.arange(2))))
+    assert [t.shape[0] for t in batch] == [1, 3]
+
+
+def test_unresolvable_collate_fails_when_a_loader_is_built_not_at_startup() -> None:
+    """Attacks with their own loaders (LLM) still run; rebuilding the training loader fails loudly."""
+    handler = _bare_mia_handler()
+    handler.target_model_metadata = _metadata(
+        data_loader=DataLoaderConfig(params={"batch_size": 2}, collate_fn="train:CausalLMCollate"))
+    handler._load_dataloader_params(None)  # warns, does not raise
+    assert handler.collate_fn is None
+    with pytest.raises(ValueError, match="custom DataLoader collate_fn"):
+        handler.get_dataloader(np.arange(2))
 
 
 # ---------------------------------------------------------------------------------------------------

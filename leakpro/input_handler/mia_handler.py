@@ -5,8 +5,10 @@
 """Parent class for user inputs."""
 
 import inspect
+import sys
 import types
 from pathlib import Path
+from typing import Callable, Optional
 
 import numpy as np
 import torch
@@ -43,6 +45,8 @@ class MIAHandler:
     def __init__(self:Self, configs: dict, user_input_handler:AbstractInputHandler,
                  training_handler:AbstractInputHandler = None) -> None:
         self.configs = configs
+        # training_handler provides train() and eval(); falls back to user_input_handler
+        _training = training_handler if training_handler is not None else user_input_handler
         # UserDataset always comes from the data handler (user_input_handler). It is needed before the
         # population is loaded, because the population is rebuilt with it.
         self.UserDataset = user_input_handler.UserDataset
@@ -51,10 +55,7 @@ class MIAHandler:
         self._load_trained_target_model()
         self._load_population()
         self._load_criterion()
-        self._load_dataloader_params()
-
-        # training_handler provides train() and eval(); falls back to user_input_handler
-        _training = training_handler if training_handler is not None else user_input_handler
+        self._load_dataloader_params(user_input_handler, _training)
 
         # Attach methods defined in AbstractInputHandler from the training handler
         for name, _ in inspect.getmembers(AbstractInputHandler, predicate=inspect.isfunction):
@@ -102,6 +103,7 @@ class MIAHandler:
 
         try:
             target_module = import_module_from_file(module_path)
+            self.target_module = target_module
             self.target_model_blueprint = get_class_from_module(target_module, model_class)
             logger.info(f"Target model blueprint created from {model_class} in {module_path}.")
         except Exception as e:
@@ -168,11 +170,79 @@ class MIAHandler:
 
         self._criterion = loss_cls(**criterion_config.params)  # Instantiate the loss function
 
-    def _load_dataloader_params(self:Self) -> None:
+    def _load_dataloader_params(self:Self, *handlers: Any) -> None:
         dataloader_config = self.target_model_metadata.data_loader
         if not isinstance(dataloader_config, DataLoaderConfig):
             raise ValueError("Dataloader is not a valid schema.")
         self.dataloader_config = dataloader_config
+        # An unresolvable custom collate is reported now but only raised when LeakPro builds a DataLoader
+        # from the metadata: attacks that bring their own loaders (e.g. the LLM attacks) never need it.
+        self._collate_error = None
+        try:
+            self.collate_fn = self._resolve_collate_fn(dataloader_config.collate_fn, handlers)
+        except ValueError as e:
+            self.collate_fn, self._collate_error = None, str(e)
+            logger.warning(self._collate_error)
+
+    @staticmethod
+    def _handler_collate_fn(handler: Any, owner: Any) -> Optional[Callable]:  # noqa: ANN401
+        """Return ``handler.collate_fn`` if defined, binding a plain method to ``owner`` like other handler methods."""
+        if handler is None:
+            return None
+        static = inspect.getattr_static(handler, "collate_fn", None)
+        if static is None:
+            return None
+        if isinstance(static, staticmethod):
+            return static.__func__
+        if isinstance(handler, type) and inspect.isfunction(static):
+            return types.MethodType(static, owner)
+        fn = handler.collate_fn
+        return fn if callable(fn) else None
+
+    def _resolve_collate_fn(self:Self, reference: Optional[str], handlers: tuple) -> Optional[Callable]:
+        """Find the collate function for DataLoaders rebuilt from the metadata.
+
+        1. A ``collate_fn`` defined on the input handler (or model handler) always wins.
+        2. Otherwise, if the target was trained with a custom collate (``reference`` is its
+           ``'module:qualname'``), the function is looked up by qualname in the user's own, already
+           imported modules: the handlers', the UserDataset's and the target model's. Metadata never
+           causes an import, so a metadata file cannot point LeakPro at arbitrary code.
+        3. If it cannot be found, raise: falling back to ``default_collate`` would fail later, or
+           silently batch the data differently from training.
+        """
+        for handler in handlers:
+            fn = self._handler_collate_fn(handler, self)
+            if fn is not None:
+                logger.info("Using collate_fn from the input handler for DataLoaders built by LeakPro.")
+                return fn
+        if reference is None:
+            return None
+
+        qualname = reference.rpartition(":")[2]
+        owners = [h if isinstance(h, type) else type(h) for h in handlers if h is not None] + [self.UserDataset]
+        modules = [sys.modules.get(getattr(o, "__module__", ""), None) for o in owners]
+        modules.append(getattr(self, "target_module", None))
+        if "<" not in qualname:  # lambdas and nested functions cannot be found by name
+            for module in dict.fromkeys(m for m in modules if m is not None):
+                obj = module
+                for part in qualname.split("."):
+                    obj = getattr(obj, part, None)
+                    if obj is None or isinstance(obj, types.ModuleType):
+                        obj = None  # never walk from the user's module into modules it imports (os.system)
+                        break
+                # Only a plain Python function under its own name: not a builtin, not an alias, and not a
+                # class (a callable-instance collate is recorded under its class name, and calling the class
+                # would construct a new object rather than collate a batch).
+                if inspect.isfunction(obj) and obj.__qualname__ == qualname:
+                    logger.info(f"Using collate_fn '{qualname}' from {module.__name__} (recorded as '{reference}').")
+                    return obj
+
+        name = qualname if "<" not in qualname else "my_collate"
+        raise ValueError(
+            f"The target model was trained with a custom DataLoader collate_fn ('{reference}'), but LeakPro "
+            f"cannot find it. Give your input handler a collate_fn, e.g. `collate_fn = staticmethod({name})`, or "
+            "define the function under that name in your handler, dataset or model module. LeakPro does not "
+            "import code named in metadata files.")
 
     #------------------------------------------------
     # Methods related to population dataset
@@ -246,10 +316,16 @@ class MIAHandler:
                        batch_size:int=None,
                        shuffle:bool=None) -> DataLoader:
         """Default implementation of the dataloader."""
+        if getattr(self, "_collate_error", None):
+            # Never fall back to default_collate for a target trained with a custom one: it either fails
+            # later with an opaque error or batches the data differently from training.
+            raise ValueError(self._collate_error)
         dataset = self.get_dataset(dataset_indices, params)
 
-        # Get default parameters from stored config (includes batch size, collate_fn, shuffle etc.)
+        # Get default parameters from stored config (batch size, shuffle, workers etc.)
         dataloader_params = self.dataloader_config.params.copy()
+        if getattr(self, "collate_fn", None) is not None:
+            dataloader_params["collate_fn"] = self.collate_fn
 
         if batch_size is not None:
             dataloader_params["batch_size"] = batch_size

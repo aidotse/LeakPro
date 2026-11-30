@@ -132,7 +132,6 @@ def train_target_model(train_config, train_loader, test_loader, train_indices, t
     LeakPro.save_target_model(model, train_config["run"]["log_dir"])
 
     # Create metadata to be used by LeakPro
-    from leakpro import LeakPro
     meta_data = LeakPro.make_mia_metadata(train_result = train_result,
                                         optimizer = optimizer,
                                         loss_fn = criterion,

@@ -9,16 +9,10 @@ import inspect
 from torch.nn import Module
 from torch.optim import Optimizer
 from torch.utils.data import DataLoader, RandomSampler
-from torch.utils.data._utils.collate import default_collate
 
 from leakpro.schemas import DataLoaderConfig, LossConfig, OptimizerConfig
 from leakpro.utils.import_helper import Union
 from leakpro.utils.logger import logger
-
-# DataLoader arguments that hold runtime objects (functions, generators, multiprocessing contexts).
-# Metadata is stored as JSON, so these are not recorded: a DataLoader rebuilt from the metadata uses
-# PyTorch's defaults for them. Attacks that need a special collate (e.g. LLM attacks) set it themselves.
-_RUNTIME_ONLY_DATALOADER_ARGS = ("collate_fn", "worker_init_fn", "generator", "multiprocessing_context")
 
 
 def _filter_metadata_to_use_init_params(cls_name:Union[Optimizer, Module], metadata_params: dict) -> dict:
@@ -47,21 +41,25 @@ def optimizer_to_config(optimizer: Optimizer) -> OptimizerConfig:
     return OptimizerConfig(name=optimizer_name, params=params)
 
 def dataloader_to_config(dataloader: DataLoader) -> DataLoaderConfig:
-    """Convert a PyTorch DataLoader to a DataLoaderConfig, excluding the dataset, samplers and runtime-only objects."""
+    """Convert a PyTorch DataLoader to a DataLoaderConfig, excluding the dataset and samplers.
+
+    Runtime-only arguments (generator, worker_init_fn, ...) are dropped by ``DataLoaderConfig``; a custom
+    ``collate_fn`` is recorded by name and must be available at audit time (see ``DataLoaderConfig.collate_fn``).
+    """
 
     # Exclude 'dataset' and 'batch_sampler' from stored parameters
     exclude_keys = {"dataset", "sampler", "batch_sampler"}
     init_signature = inspect.signature(DataLoader.__init__)  # Get constructor signature
     param_names = [name for name in list(init_signature.parameters.keys())[1:] if name not in exclude_keys]
     params = {name: getattr(dataloader, name) for name in param_names if hasattr(dataloader, name)}
-    for name in _RUNTIME_ONLY_DATALOADER_ARGS:
-        value = params.pop(name, None)
-        if value is not None and value is not default_collate:
-            logger.warning(f"DataLoader {name}={value!r} cannot be stored in JSON metadata and is not recorded; "
-                           "loaders rebuilt from the metadata use the PyTorch default.")
     params["shuffle"] = isinstance(dataloader.sampler, RandomSampler) # this is stored in sampler so must be handled separately
 
-    return DataLoaderConfig(params=params)
+    config = DataLoaderConfig(params=params)
+    if config.collate_fn is not None:
+        logger.info(f"Recorded custom collate_fn '{config.collate_fn}' by name. At audit time LeakPro uses your "
+                    "input handler's collate_fn, or finds this function by name in your handler, dataset or "
+                    "model module.")
+    return config
 
 
 

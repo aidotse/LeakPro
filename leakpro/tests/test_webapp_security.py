@@ -140,6 +140,27 @@ class TestApiBoundary:
             assert res.status_code == 400
         assert not escape_target.exists()
 
+    def test_validate_metadata_reports_non_json_file(self: Self) -> None:
+        """An uploaded pickle / truncated file is reported as not JSON, not as 'all fields present'."""
+        client, auth = self._client()
+        job_id = client.post("/jobs", headers=auth).json()["job_id"]
+
+        def validate(content: bytes) -> dict:
+            client.post(f"/jobs/{job_id}/upload/model-metadata", params={"model_name": "m"},
+                        files={"file": ("model_metadata.json", content, "application/json")}, headers=auth)
+            return client.post(f"/jobs/{job_id}/validate/model-metadata", params={"model_name": "m"},
+                               headers=auth).json()
+
+        res = validate(b"\x80\x04\x95pickle bytes")
+        assert res["ok"] is False and res["present_fields"] == []
+        assert "epochs" in res["missing_fields"] and "not valid JSON" in res["error"]
+
+        res = validate(b"[1, 2]")  # JSON, but not an object
+        assert res["ok"] is False and res["present_fields"] == [] and res["error"]
+
+        res = validate(b'{"epochs": 1}')  # still reports the missing fields individually
+        assert res["ok"] is False and "epochs" in res["present_fields"] and "train_indices" in res["missing_fields"]
+
     def test_query_token_not_accepted_on_http(self: Self) -> None:
         """?token= must not authenticate HTTP routes — it lands in access logs."""
         from leakpro.webapp.backend import security

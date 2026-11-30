@@ -109,11 +109,36 @@ LeakPro.save_mia_metadata(old_metadata, "target")  # writes target/model_metadat
 ```
 
 `LeakPro.save_mia_metadata` is the same as
-`leakpro.utils.safe_io.save_json(old_metadata, "target/model_metadata.json")`. Free-form fields
-(`init_params`, optimizer/loss/dataloader `params`, `EvalOutput.extra`) must be JSON-representable:
-NumPy scalars, arrays and tensors are converted to plain numbers and lists automatically, and anything
-else (a function, a module, an arbitrary object) is rejected. A custom DataLoader `collate_fn` is not
-recorded in the metadata.
+`leakpro.utils.safe_io.save_json(old_metadata, "target/model_metadata.json")`. The object is validated
+again before it is written, so runtime-only DataLoader arguments stored by older versions
+(`collate_fn=default_collate`, `generator`, `worker_init_fn`, `multiprocessing_context`) are dropped.
+
+What the free-form fields (`init_params`, optimizer/loss/dataloader `params`, `EvalOutput.extra`) may
+hold:
+
+| Value | Stored as |
+|-------|-----------|
+| numbers, strings, booleans, `None`, lists, dicts with string keys | plain JSON (NaN/inf as `NaN`/`Infinity`) |
+| NumPy scalars and arrays | plain numbers and lists |
+| tensors | a tagged entry with dtype and shape; loaded back as a tensor (e.g. `CrossEntropyLoss(weight=...)`) |
+| `torch.dtype`, `torch.device` | a tagged entry; loaded back as the same object |
+| classes and functions defined in `torch.nn` (`nn.ReLU`, `nn.functional.relu`) | a tagged `module:qualname` reference |
+
+Anything else (a module instance, a class from your own code, an arbitrary object) is rejected when the
+metadata is built. Store a plain value instead (e.g. `activation="relu"`) and build the object in your
+model's `__init__`. When metadata is loaded, only `torch.nn` modules are ever imported.
+
+**Custom `collate_fn`.** A custom DataLoader `collate_fn` is recorded by name only
+(`data_loader.collate_fn`, e.g. `"my_utils:pad_batch"`). At audit time LeakPro uses, in order:
+
+1. a `collate_fn` on your input handler, e.g. `collate_fn = staticmethod(pad_batch)`;
+2. a function with that name in your handler's, `UserDataset`'s or target model's module.
+
+If neither exists LeakPro logs a warning at startup and raises as soon as it needs to rebuild the
+training DataLoader (e.g. to train shadow models), instead of falling back to PyTorch's default collate.
+Attacks that build their own loaders, such as the LLM attacks, are not affected.
+LeakPro never imports a module because a metadata file names it. Callable objects (an instance of a
+collator class) and lambdas cannot be found by name; put them on the handler.
 
 For new targets, build the metadata with `LeakPro.make_mia_metadata(...)` as before and save it with
 `LeakPro.save_mia_metadata`.

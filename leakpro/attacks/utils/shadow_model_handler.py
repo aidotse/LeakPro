@@ -89,8 +89,11 @@ class ShadowModelHandler(ModelHandler):
         """
         if isinstance(value, dict):
             return tuple((key, self._freeze_value(val)) for key, val in sorted(value.items()))
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return tuple(self._freeze_value(item) for item in value)
+        if isinstance(value, Tensor):
+            # Tensors compare elementwise; freeze them to a value that compares as a whole.
+            return ("tensor", str(value.dtype), tuple(value.shape), self._freeze_value(value.detach().cpu().tolist()))
         return value
 
     def _current_training_signature(self:Self, data_size:int) -> tuple:

@@ -49,8 +49,10 @@ Files written with older LeakPro versions (``.pkl``) are refused with a pointer 
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,6 +81,8 @@ _PARAM_PREFIX = "param:"
 _OFFSETS_SUFFIX = "__offsets"
 # dtype kinds np.save writes without pickle: bool, ints, floats, complex, unicode, bytes, datetimes.
 _PLAIN_DTYPE_KINDS = set("biufcUSMm")
+# dtype kinds whose .tolist() gives JSON values: bool, ints, floats, unicode.
+_JSON_DTYPE_KINDS = set("biufU")
 
 
 class LegacyPickleFormatError(ValueError):
@@ -136,13 +140,13 @@ def to_jsonable(value: Any, where: str = "value") -> Any:  # noqa: ANN401
     """
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        if value.dtype.kind not in _PLAIN_DTYPE_KINDS - {"M", "m"}:
-            raise ValueError(f"{where}: array of dtype {value.dtype} is not JSON-representable")
-        return value.tolist()
+    if isinstance(value, (np.generic, np.ndarray)):
+        if value.dtype.kind not in _JSON_DTYPE_KINDS:
+            raise ValueError(f"{where}: NumPy value of dtype {value.dtype} is not JSON-representable")
+        return value.tolist()  # a NumPy scalar's .tolist() is its Python scalar
     if isinstance(value, torch.Tensor):
+        if value.is_complex():
+            raise ValueError(f"{where}: tensor of dtype {value.dtype} is not JSON-representable")
         return value.detach().cpu().tolist()
     if isinstance(value, (list, tuple)):
         return [to_jsonable(v, f"{where}[{i}]") for i, v in enumerate(value)]
@@ -159,16 +163,165 @@ def to_jsonable(value: Any, where: str = "value") -> Any:  # noqa: ANN401
     )
 
 
+# ---------------------------------------------------------------------------------------------------
+# Free-form parameters in metadata (init_params, optimizer/loss/dataloader params, EvalOutput.extra)
+# ---------------------------------------------------------------------------------------------------
+#: Key marking a tagged value in JSON metadata, e.g. {"__leakpro_type__": "tensor", ...}.
+PARAM_TYPE_TAG = "__leakpro_type__"
+# Classes and functions stored by reference must live in torch.nn (nn.ReLU, nn.functional.relu, ...).
+# Nothing outside it is ever imported when metadata is loaded.
+_TORCH_OBJECT_MODULE = re.compile(r"^torch\.nn(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_QUALNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$")
+
+PARAM_TYPES_HELP = (
+    "Metadata params may hold numbers, strings, booleans, None, lists, dicts with string keys, NumPy "
+    "scalars/arrays (stored as lists), tensors, torch.dtype, torch.device and classes or functions from "
+    "torch.nn (e.g. nn.ReLU, nn.functional.relu). For anything else store a plain value (e.g. the name "
+    "'relu') and build the object in your model's __init__."
+)
+
+
+def _resolve_torch_object(path: str, where: str) -> Any:  # noqa: ANN401
+    """Return the ``torch.nn`` class or function named by ``'module:qualname'``, importing only torch.nn modules."""
+    module_name, _, qualname = path.partition(":")
+    if not _TORCH_OBJECT_MODULE.match(module_name) or not _QUALNAME.match(qualname):
+        raise ValueError(f"{where}: '{path}' is not a torch.nn class or function")
+    try:
+        obj = importlib.import_module(module_name)
+        for part in qualname.split("."):
+            obj = getattr(obj, part)
+    except (ImportError, AttributeError) as e:
+        raise ValueError(f"{where}: cannot find '{path}' in this torch version") from e
+    # Re-exported names (e.g. a module attribute pointing outside torch.nn) are refused.
+    if getattr(obj, "__module__", None) != module_name or getattr(obj, "__qualname__", None) != qualname:
+        raise ValueError(f"{where}: '{path}' is not a torch.nn class or function")
+    return obj
+
+
+def _torch_object_path(value: Any) -> Optional[str]:  # noqa: ANN401
+    """Return ``'module:qualname'`` if ``value`` is a class or function defined in torch.nn, else None."""
+    if not (isinstance(value, type) or callable(value)) or isinstance(value, torch.nn.Module):
+        return None
+    module_name = getattr(value, "__module__", None)
+    qualname = getattr(value, "__qualname__", None)
+    if not isinstance(module_name, str) or not isinstance(qualname, str):
+        return None
+    path = f"{module_name}:{qualname}"
+    try:
+        return path if _resolve_torch_object(path, "") is value else None
+    except ValueError:
+        return None
+
+
+def _decode_tagged_param(value: Mapping[str, Any], where: str) -> Any:  # noqa: ANN401
+    kind = value.get(PARAM_TYPE_TAG)
+    try:
+        if kind == "tensor":
+            dtype = getattr(torch, str(value["dtype"]), None)
+            if not isinstance(dtype, torch.dtype):
+                raise ValueError(f"unknown dtype {value['dtype']!r}")
+            return torch.tensor(value["data"], dtype=dtype).reshape([int(d) for d in value["shape"]])
+        if kind == "dtype":
+            dtype = getattr(torch, str(value["name"]), None)
+            if not isinstance(dtype, torch.dtype):
+                raise ValueError(f"unknown dtype {value['name']!r}")
+            return dtype
+        if kind == "device":
+            return torch.device(str(value["name"]))
+        if kind == "torch_object":
+            return _resolve_torch_object(str(value["path"]), where)
+    except (KeyError, TypeError, RuntimeError) as e:
+        raise ValueError(f"{where}: malformed {kind!r} entry ({e})") from e
+    raise ValueError(f"{where}: unknown {PARAM_TYPE_TAG} {kind!r}")
+
+
+def normalize_param(value: Any, where: str = "params") -> Any:  # noqa: ANN401, C901, PLR0911 -- one type dispatch
+    """Validate a metadata parameter value, keeping the objects :func:`encode_param` can store.
+
+    NumPy values become plain Python values and tuples become lists (as before). Tensors (moved to
+    CPU), ``torch.dtype``, ``torch.device`` and ``torch.nn`` classes/functions are kept as objects so
+    that ``loss_cls(**params)`` and ``model_cls(**init_params)`` get the same arguments after a JSON
+    round trip. Tagged dicts read from JSON are decoded back into those objects. Anything else raises
+    ``ValueError`` naming the entry (see :data:`PARAM_TYPES_HELP`).
+    """
+    if value is None or isinstance(value, (bool, int, float, str, torch.dtype, torch.device)):
+        return value
+    if isinstance(value, torch.Tensor):
+        if value.is_complex():
+            raise ValueError(f"{where}: tensor of dtype {value.dtype} cannot be stored in metadata")
+        return value.detach().cpu()
+    if isinstance(value, (np.generic, np.ndarray)):
+        return to_jsonable(value, where)
+    if isinstance(value, (list, tuple)):
+        return [normalize_param(v, f"{where}[{i}]") for i, v in enumerate(value)]
+    if isinstance(value, Mapping):
+        if PARAM_TYPE_TAG in value:
+            return _decode_tagged_param(value, where)
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{where}: dict key {k!r} is not a string, so it cannot be stored as JSON")
+            out[k] = normalize_param(v, f"{where}[{k!r}]")
+        return out
+    if _torch_object_path(value) is not None:
+        return value
+    raise ValueError(
+        f"{where}: {type(value).__module__}.{type(value).__qualname__} is not JSON-representable. "
+        f"{PARAM_TYPES_HELP}"
+    )
+
+
+def encode_param(value: Any) -> Any:  # noqa: ANN401, PLR0911 -- one type dispatch
+    """Turn a value accepted by :func:`normalize_param` into JSON, tagging tensors, dtypes, devices and torch.nn objects."""
+    if isinstance(value, torch.Tensor):
+        return {PARAM_TYPE_TAG: "tensor", "dtype": str(value.dtype).removeprefix("torch."),
+                "shape": list(value.shape), "data": value.tolist()}
+    if isinstance(value, torch.dtype):
+        return {PARAM_TYPE_TAG: "dtype", "name": str(value).removeprefix("torch.")}
+    if isinstance(value, torch.device):
+        return {PARAM_TYPE_TAG: "device", "name": str(value)}
+    if isinstance(value, (list, tuple)):
+        return [encode_param(v) for v in value]
+    if isinstance(value, Mapping):
+        return {k: encode_param(v) for k, v in value.items()}
+    path = _torch_object_path(value)
+    if path is not None:
+        return {PARAM_TYPE_TAG: "torch_object", "path": path}
+    return value
+
+
+def _raw_fields(value: Any) -> Any:  # noqa: ANN401
+    """Return a pydantic model's stored field values as plain dicts, without running its serializers.
+
+    Used to re-validate a model before it is written. Reading ``__dict__`` directly (rather than
+    ``model_dump``) also works for objects unpickled from an older LeakPro, whose ``__dict__`` may
+    hold runtime objects or lack fields added since; missing fields then take their defaults.
+    """
+    if isinstance(value, BaseModel):
+        fields = dict(value.__dict__)
+        fields.update(getattr(value, "__pydantic_extra__", None) or {})
+        return {k: _raw_fields(v) for k, v in fields.items()}
+    if isinstance(value, dict):
+        return {k: _raw_fields(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_raw_fields(v) for v in value]
+    return value
+
+
 def save_json(obj: Union[BaseModel, Mapping[str, Any]], path: PathLike) -> None:
     """Write a pydantic model or a dict as JSON.
 
-    Pydantic models are written with ``model_dump_json`` and read back with
-    :func:`load_json` (``schema.model_validate_json``). Dicts must be JSON-representable
-    (see :func:`to_jsonable`).
+    Pydantic models are validated again (so an object mutated after construction, or one unpickled
+    from an older LeakPro, is checked and cleaned the same way as a new one), written with
+    ``model_dump_json`` and read back with :func:`load_json` (``schema.model_validate_json``). Dicts
+    must be JSON-representable (see :func:`to_jsonable`). NaN and infinity are written as the
+    ``NaN``/``Infinity`` constants that Python's and pydantic's JSON readers accept.
     """
     reject_legacy_pickle(path, expected="a .json path")
-    text = obj.model_dump_json(indent=2) if isinstance(obj, BaseModel) else json.dumps(
-        to_jsonable(obj, "json"), indent=2)
+    if isinstance(obj, BaseModel):
+        text = type(obj).model_validate(_raw_fields(obj)).model_dump_json(indent=2)
+    else:
+        text = json.dumps(to_jsonable(obj, "json"), indent=2)
     Path(path).write_text(text, encoding="utf-8")
 
 
@@ -318,6 +471,9 @@ def _encode_ragged(name: str, items: list, out: dict[str, np.ndarray]) -> dict:
         dtype = "str"
     elif all(isinstance(v, torch.Tensor) for v in items) or all(isinstance(v, np.ndarray) for v in items):
         elements = "torch" if isinstance(items[0], torch.Tensor) else "numpy"
+        # Checked before conversion: .numpy() itself fails on bfloat16 with a less helpful error.
+        if elements == "torch" and any(v.dtype == torch.bfloat16 for v in items):
+            raise UnsupportedPopulationError(f"'{name}': bfloat16 tensors cannot be stored in .npz; cast to float32")
         arrays = [_as_plain_array(v, f"'{name}' element {i}") for i, v in enumerate(items)]
         if any(a.ndim != 1 for a in arrays):
             raise UnsupportedPopulationError(
@@ -326,8 +482,6 @@ def _encode_ragged(name: str, items: list, out: dict[str, np.ndarray]) -> dict:
         dtypes = {a.dtype for a in arrays}
         if len(dtypes) != 1:
             raise UnsupportedPopulationError(f"'{name}': ragged entries have mixed dtypes {sorted(map(str, dtypes))}")
-        if elements == "torch" and items[0].dtype == torch.bfloat16:
-            raise UnsupportedPopulationError(f"'{name}': bfloat16 tensors cannot be stored in .npz; cast to float32")
         out[name] = np.concatenate(arrays) if arrays else np.empty(0)
         lengths = [len(a) for a in arrays]
         dtype = str(out[name].dtype)

@@ -678,7 +678,17 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
         load_json(meta_path, MIAMetaDataSchema)
         return {"ok": True, "present_fields": required, "missing_fields": []}
     except ValidationError as e:
-        problems = {str(err["loc"][0]) for err in e.errors() if err.get("loc")}
+        errors = e.errors()
+        # A file that is not JSON at all (e.g. an old model_metadata.pkl) fails with json_invalid and
+        # no field location: report that instead of "every field present, nothing missing".
+        if any(err.get("type") == "json_invalid" for err in errors):
+            return {"ok": False, "present_fields": [], "missing_fields": required,
+                    "error": "The metadata file is not valid JSON. Upload model_metadata.json (LeakPro no longer "
+                             "reads model_metadata.pkl; see MIGRATING_FROM_PICKLE.md)."}
+        problems = {str(err["loc"][0]) for err in errors if err.get("loc")}
+        if not problems:  # only document-level errors (e.g. the top level is not an object)
+            return {"ok": False, "present_fields": [], "missing_fields": required,
+                    "error": safe_detail(e, "Metadata is not a JSON object with the expected fields")}
         missing = [k for k in required if k in problems]
         return {"ok": False, "present_fields": [k for k in required if k not in problems],
                 "missing_fields": missing,
