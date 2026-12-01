@@ -35,12 +35,13 @@ Every phase follows the thesis pipeline step by step. The differences:
 
 | | Here | Thesis |
 |---|---|---|
+| Temperature decay (Phases 1 and 4) | Top 40 tokens, no nucleus filter, as in Carlini et al. (top-n 40) | `top_p=0.95`, no top-k filter: at temperature 10 nearly the whole vocabulary stays in, so the first tokens are close to random |
 | Fine-tuning | LoRA on the unquantized model (dtype from the hardware), fp32 AdamW in a PyTorch loop that follows HuggingFace's `Trainer`; an adapter is saved after every epoch and Phase 4 uses `checkpoint_epoch` (default: the last) | QLoRA (4-bit base model), 8-bit paged AdamW, fp16, TRL's `SFTTrainer`; a checkpoint after every epoch, Phase 4 uses a chosen one |
 
 Phase 2 novelty compares window strings with S0's exhaustive window set, as the thesis does. Window
 strings depend on where the window grid falls, so S0 text shifted by a word (for example after a
-prefix cut inside a word, which the space join splits) also counts as novel. Compared with Carlini et al., sampling uses `top_p=0.95` without a top-k filter (they use
-top-n 40 without a nucleus filter) and prefixes are continued greedily (they sample).
+prefix cut inside a word, which the space join splits) also counts as novel. Compared with Carlini et al., `baseline` sampling uses `top_p=0.95` without a top-k filter
+(they use top-n 40 without a nucleus filter) and prefixes are continued greedily (they sample).
 
 The **attacker verifier** (`attacker_verifier`) is a public corpus the attacker believes resembles the
 training data; its results drive the attack.
