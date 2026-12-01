@@ -244,6 +244,12 @@ def _torch_object_path(value: Any) -> Optional[str]:  # noqa: ANN401
         candidates.append(f"{module_name}:{qualname}")
     if isinstance(name, str):  # builtins re-exported by torch.nn.functional, allow-listed torch functions
         candidates += [f"{_FUNCTIONAL_MODULE}:{name}", f"torch:{name}"]
+    if isinstance(value, types.BuiltinFunctionType):
+        # A builtin exported under another name (F.logsigmoid is torch._C._nn.log_sigmoid): use the public
+        # torch.nn.functional attribute that is this object.
+        functional = importlib.import_module(_FUNCTIONAL_MODULE)
+        candidates += [f"{_FUNCTIONAL_MODULE}:{attr}" for attr, obj in vars(functional).items()
+                       if obj is value and not attr.startswith("_")]
     for path in candidates:
         try:
             if _resolve_torch_object(path, "") is value:
@@ -413,8 +419,11 @@ def load_state_dict(path: PathLike, map_location: Any = "cpu") -> Any:  # noqa: 
     except OSError:
         raise  # missing, unreadable, a directory, ...: not a format problem
     except Exception as e:
-        # weights_only refusals surface as pickle.UnpicklingError ("Weights only load failed ...").
-        if type(e).__name__ == "UnpicklingError" or "weights only" in str(e).lower():
+        # A file that pickles a class weights_only does not allow (a whole nn.Module, a __reduce__ payload)
+        # names it: "Unsupported global: GLOBAL torch.nn.modules.linear.Linear ...". Files that are not
+        # torch archives at all (garbage, a renamed safetensors file) also fail as "Weights only load failed",
+        # but without a global, and must not be told to re-save model.state_dict().
+        if "Unsupported global" in str(e) or "GLOBAL " in str(e):
             raise ValueError(
                 f"Could not load '{path}' with torch.load(weights_only=True). LeakPro only loads tensors and "
                 f"state dicts; if the file holds a whole model, re-save model.state_dict(). See {MIGRATION_DOC}. "
@@ -574,6 +583,8 @@ def _encode_array(name: str, value: Any, out: dict[str, np.ndarray]) -> dict:  #
 def _decode_array(name: str, meta: dict, npz: Any) -> Any:  # noqa: ANN401
     arr = npz[name]
     if meta.get("ragged"):
+        if name + _OFFSETS_SUFFIX not in npz.files:
+            raise ValueError(f"'{name}': ragged array is missing its '{name}{_OFFSETS_SUFFIX}' offsets")
         offsets = npz[name + _OFFSETS_SUFFIX]
         out = np.empty(len(offsets) - 1, dtype=object)
         elements = meta.get("elements", "numpy")
@@ -700,12 +711,30 @@ def _pick_plain(npz: Any, keys: tuple[str, ...]) -> Optional[str]:  # noqa: ANN4
     return next((k for k in keys if k in npz.files), None)
 
 
-def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN401
-    """Decode an ``.npz`` that carries a LeakPro population header."""
-    header = json.loads(str(npz[POPULATION_HEADER_KEY][()]))
+def _read_population_header(path: PathLike, npz: Any) -> dict:  # noqa: ANN401
+    """Parse and shape-check the JSON header, raising ``ValueError`` naming the file if it is malformed."""
+    try:
+        header = json.loads(str(npz[POPULATION_HEADER_KEY][()]))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"'{path}': the population header is not valid JSON ({e})") from e
+    if not isinstance(header, dict):
+        raise ValueError(f"'{path}': the population header must be a JSON object, got {type(header).__name__}")
     version = header.get("format_version")
     if version != POPULATION_FORMAT_VERSION:
         raise ValueError(f"'{path}': unsupported population format_version {version!r}")
+    arrays = header.get("arrays")
+    if not isinstance(arrays, dict) or not all(isinstance(arrays.get(k), dict) for k in ("data", "targets")):
+        raise ValueError(f"'{path}': the population header must describe the 'data' and 'targets' arrays")
+    if not all(isinstance(meta, dict) and name in npz.files for name, meta in arrays.items()):
+        raise ValueError(f"'{path}': the population header lists arrays the file does not contain")
+    if not isinstance(header.get("params", {}), dict):
+        raise ValueError(f"'{path}': the population header's 'params' must be a JSON object")
+    return header
+
+
+def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN401
+    """Decode an ``.npz`` that carries a LeakPro population header."""
+    header = _read_population_header(path, npz)
     arrays = header["arrays"]
     data = _decode_array("data", arrays["data"], npz)
     targets = _decode_array("targets", arrays["targets"], npz)

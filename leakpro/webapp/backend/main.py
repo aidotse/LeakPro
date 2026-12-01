@@ -674,12 +674,12 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
 
     required = ["train_indices", "test_indices", "optimizer", "criterion",
                 "data_loader", "epochs", "train_result", "test_result", "dataset"]
-    not_json = {"ok": False, "present_fields": [], "missing_fields": required,
+    not_json = {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
                 "error": "The metadata file is not valid JSON. Upload model_metadata.json (LeakPro no longer "
                          "reads model_metadata.pkl; see MIGRATING_FROM_PICKLE.md)."}
     try:
         load_json(meta_path, MIAMetaDataSchema)
-        return {"ok": True, "present_fields": required, "missing_fields": []}
+        return {"ok": True, "present_fields": required, "missing_fields": [], "invalid_fields": []}
     except UnicodeDecodeError:
         # Binary content, e.g. an old pickled model_metadata.pkl: not even text.
         return not_json
@@ -689,17 +689,25 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
         # "every field present, nothing missing".
         if any(err.get("type") == "json_invalid" for err in errors):
             return not_json
-        problems = {str(err["loc"][0]) for err in errors if err.get("loc")}
-        if not problems:  # only document-level errors (e.g. the top level is not an object)
-            return {"ok": False, "present_fields": [], "missing_fields": required,
+        located = [err for err in errors if err.get("loc")]
+        if not located:  # only document-level errors (e.g. the top level is not an object)
+            return {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
                     "error": safe_detail(e, "Metadata is not a JSON object with the expected fields")}
-        missing = [k for k in required if k in problems]
-        return {"ok": False, "present_fields": [k for k in required if k not in problems],
-                "missing_fields": missing,
-                "error": safe_detail(e, f"Invalid metadata fields: {', '.join(sorted(problems))}")}
+        # A top-level field is missing only if pydantic says so for the field itself; an error deeper in a
+        # field that is present (train_result.accuracy = 1.2) or an unknown extra key makes it invalid.
+        missing_set = {str(err["loc"][0]) for err in located if err.get("type") == "missing" and len(err["loc"]) == 1}
+        invalid_set = {str(err["loc"][0]) for err in located} - missing_set
+        missing = [k for k in required if k in missing_set]
+        invalid = [k for k in required if k in invalid_set] + sorted(invalid_set - set(required))
+        summary = "; ".join(part for part in (
+            f"missing: {', '.join(missing)}" if missing else "",
+            f"invalid: {', '.join(invalid)}" if invalid else "") if part)
+        return {"ok": False, "present_fields": [k for k in required if k not in missing_set],
+                "missing_fields": missing, "invalid_fields": invalid,
+                "error": safe_detail(e, f"Metadata fields {summary}")}
     except Exception as e:
         _logger.exception("metadata validation failed for job %s", job_id)
-        return {"ok": False, "present_fields": [], "missing_fields": required,
+        return {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
                 "error": safe_detail(e, "Failed to read metadata (expected model_metadata.json)")}
 
 

@@ -296,7 +296,8 @@ class TestUploadsAreNeverUnpickled:
         client.post(f"/jobs/{job_id}/upload/model-metadata", params=params, headers=auth,
                     files={"file": ("model_metadata.json", _valid_metadata_json().encode(), "application/json")})
         res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth)
-        assert res.json() == {"ok": True, "present_fields": res.json()["present_fields"], "missing_fields": []}
+        assert res.json() == {"ok": True, "present_fields": res.json()["present_fields"], "missing_fields": [],
+                              "invalid_fields": []}
 
     def test_metadata_missing_fields_are_reported(self: Self) -> None:
         """Missing fields come from the pydantic ValidationError."""
@@ -311,3 +312,21 @@ class TestUploadsAreNeverUnpickled:
         res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth).json()
         assert res["ok"] is False
         assert set(res["missing_fields"]) == {"epochs", "dataset"}
+        assert res["invalid_fields"] == []
+
+    def test_metadata_invalid_fields_are_not_reported_as_missing(self: Self) -> None:
+        """A present field with a bad nested value is invalid, not missing; unknown keys are invalid too."""
+        import json
+
+        client, auth, job_id = self._client()
+        params = {"model_name": "m"}
+        meta = json.loads(_valid_metadata_json())
+        meta["train_result"]["accuracy"] = 1.2
+        meta["unexpected"] = 1
+        client.post(f"/jobs/{job_id}/upload/model-metadata", params=params, headers=auth,
+                    files={"file": ("model_metadata.json", json.dumps(meta).encode(), "application/json")})
+        res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth).json()
+        assert res["ok"] is False
+        assert res["missing_fields"] == []
+        assert res["invalid_fields"] == ["train_result", "unexpected"]
+        assert "train_result" in res["present_fields"]

@@ -198,6 +198,24 @@ def test_unrepresentable_population_is_rejected(tmp_path: Path, data, params, ma
     assert not path.exists()
 
 
+@pytest.mark.parametrize(("header", "match"), [
+    ('{"format_version": 1}', "'data' and 'targets'"),
+    ('{"format_version": 1, "arrays": {}}', "'data' and 'targets'"),
+    ("[1, 2]", "must be a JSON object"),
+    ("not json", "not valid JSON"),
+    ('{"format_version": 1, "arrays": {"data": {}, "targets": {}, "param:x": {}}}', "does not contain"),
+    ('{"format_version": 1, "arrays": {"data": {}, "targets": {}}, "params": [1]}', "'params' must be"),
+    ('{"format_version": 1, "arrays": {"data": {"ragged": true}, "targets": {}}}', "offsets"),
+])
+def test_malformed_population_header_raises_value_error(tmp_path: Path, header: str, match: str) -> None:
+    """A header with the wrong shape gets a ValueError naming the file, not a bare KeyError/AttributeError."""
+    path = tmp_path / "p.npz"
+    with open(path, "wb") as f:
+        np.savez(f, **{POPULATION_HEADER_KEY: np.array(header), "data": np.ones((2, 2)), "targets": np.zeros(2)})
+    with pytest.raises(ValueError, match=match):
+        load_population(path)
+
+
 def test_population_load_never_allows_pickle(tmp_path: Path) -> None:
     path = tmp_path / "p.npz"
     save_population(path, np.ones((2, 2)), np.zeros(2))
@@ -359,6 +377,13 @@ def test_load_state_dict_reports_io_and_truncation_errors_as_such(tmp_path: Path
     with pytest.raises(ValueError, match="truncated") as info:
         load_state_dict(path)
     assert "state_dict()" not in str(info.value)
+    # Not a torch archive at all (garbage, a renamed safetensors file): torch says "Weights only load
+    # failed" here too, but without a refused global, so no whole-model advice either.
+    path = tmp_path / "garbage.pt"
+    path.write_bytes(b"\x00not a torch file" * 10)
+    with pytest.raises(ValueError, match="as a torch.save file") as info:
+        load_state_dict(path)
+    assert "state_dict()" not in str(info.value)
 
 
 def test_save_state_dict_keeps_namedtuples(tmp_path: Path) -> None:
@@ -432,10 +457,14 @@ def test_metadata_roundtrips_tensors_dtypes_devices_and_torch_nn_objects(tmp_pat
 
 
 def test_metadata_roundtrips_builtin_activations(tmp_path: Path) -> None:
-    """F.gelu/F.softplus are C builtins (module torch._C._nn); torch.tanh/sigmoid live in torch."""
+    """F.gelu/F.softplus are C builtins (module torch._C._nn); torch.tanh/sigmoid live in torch.
+
+    F.logsigmoid is exported under a different name than its own __name__ (log_sigmoid).
+    """
     import torch.nn.functional as F  # noqa: N812
 
-    fns = {"gelu": F.gelu, "softplus": F.softplus, "tanh": torch.tanh, "sigmoid": torch.sigmoid, "silu": F.silu}
+    fns = {"gelu": F.gelu, "softplus": F.softplus, "tanh": torch.tanh, "sigmoid": torch.sigmoid, "silu": F.silu,
+           "logsigmoid": F.logsigmoid}
     path = tmp_path / "model_metadata.json"
     save_json(_metadata(init_params=fns), path)
     loaded = load_json(path, MIAMetaDataSchema).init_params
@@ -643,20 +672,20 @@ def test_callable_object_collate_is_recorded_as_instance_and_advice_builds_one()
     assert fn is InstanceHandler.collate_fn
 
 
-def test_llm_example_handler_collate_uses_population_pad_token() -> None:
-    """The example LLMDataHandler supplies the collate its metadata only names (no warning on the LLM path)."""
-    import importlib.util
+def test_handler_collate_method_is_bound_to_leakpro_handler() -> None:
+    """A `def collate_fn(self, batch)` on the handler sees LeakPro's handler as self (the LLM example's pattern)."""
+    from types import SimpleNamespace
 
-    root = Path(__file__).resolve().parents[2] / "examples" / "mia" / "llm_mia" / "llm_data_handler.py"
-    spec = importlib.util.spec_from_file_location("llm_data_handler_under_test", root)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    from leakpro.signals.token_evidence import CausalLMCollate
+
+    class Handler:
+        def collate_fn(self, batch: list) -> tuple:  # noqa: ANN101
+            return CausalLMCollate(pad_token_id=self.population.pad_token_id)(batch)
 
     handler = _bare_mia_handler()
-    handler.population = module.LLMDataHandler.UserDataset(
-        module.LLMDataHandler.as_object_array([[1, 2, 3], [4, 5]]), np.zeros(2), pad_token_id=9)
-    fn = handler._resolve_collate_fn("leakpro.signals.token_evidence:CausalLMCollate()", (module.LLMDataHandler,))
-    ids, mask = fn([handler.population[0], handler.population[1]])
+    handler.population = SimpleNamespace(pad_token_id=9)
+    fn = handler._resolve_collate_fn("leakpro.signals.token_evidence:CausalLMCollate()", (Handler,))
+    ids, mask = fn([(np.array([1, 2, 3]), None), (np.array([4, 5]), None)])
     assert ids.tolist() == [[1, 2, 3], [4, 5, 9]] and mask.tolist() == [[1, 1, 1], [1, 1, 0]]
 
 

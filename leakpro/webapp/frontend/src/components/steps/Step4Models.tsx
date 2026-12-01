@@ -303,6 +303,9 @@ function MetaValidationCard({ result }: { result: MetaValidationResult }) {
         {result.missing_fields.length > 0 && (
           <p className="text-xs text-slate-500 mt-0.5">Missing: <span className="font-mono">{result.missing_fields.join(", ")}</span></p>
         )}
+        {(result.invalid_fields ?? []).length > 0 && (
+          <p className="text-xs text-slate-500 mt-0.5">Invalid: <span className="font-mono">{(result.invalid_fields ?? []).join(", ")}</span></p>
+        )}
         {result.error && <pre className="text-xs text-red-500 mt-1 whitespace-pre-wrap">{result.error.slice(0, 300)}</pre>}
       </div>
     </div>
