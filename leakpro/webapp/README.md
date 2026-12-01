@@ -51,7 +51,9 @@ All settings are environment variables read when the backend starts.
 | `LEAKPRO_WEBAPP_JOBS_DIR` | `<repo>/webapp_jobs` | Where jobs (uploads, models, results) are stored. |
 | `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` | Runtime downloads and caches, kept out of the source tree. |
 | `LEAKPRO_WEBAPP_LOG_LINES` | `5000` | Lines of each job's log kept in memory for the live log view. |
-| `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap. |
+| `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap, enforced while the upload is received (`413`). |
+| `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. |
+| `LEAKPRO_WEBAPP_JOB_TTL_DAYS` | `0` (off) | Delete jobs that have not changed for this many days. Checked at startup and then hourly; queued or running jobs are kept. Each deletion is logged. |
 | `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are unsafe** for now: concurrent audits share one Python process (`sys.path`, `sys.modules`, GPU memory). |
 | `LEAKPRO_WEBAPP_MAX_QUEUED` | `8` | Trainings, and separately audits, that may wait for a worker. Further `/train` or `/start` calls get `429`. |
 
@@ -66,6 +68,18 @@ A cancelled audit goes back to `pending`; a cancelled training is marked as fail
 A job or training that has **started cannot be stopped** (the API answers `409`): it runs in a
 thread of the backend process, and Python cannot kill a thread. Restart the backend to stop it;
 on restart, running jobs are marked failed and queued audits go back to `pending`.
+
+## Storage and deleting jobs
+
+Each job keeps its uploads, models and results in its own directory under `LEAKPRO_WEBAPP_JOBS_DIR`.
+Delete a job from the results page (the delete icon next to a past job in *Compare Sessions*) or
+with `DELETE /jobs/{id}`; this removes the directory for good. A job whose audit or training is
+queued or running cannot be deleted (`409`). Set `LEAKPRO_WEBAPP_JOB_TTL_DAYS` to delete old jobs
+automatically.
+
+Uploads in progress are spooled in `<jobs dir>/.tmp` (unless `TMPDIR` is set), so they count
+against the same disk and the same free-space reserve. Re-uploading a file replaces the old one
+only once the new upload is complete; a failed or oversized upload leaves the old file in place.
 
 ## Live logs
 

@@ -80,6 +80,9 @@ async function upload<T>(path: string, file: File, extra?: Record<string, string
 export const api = {
   createJob: () => post<{ job_id: string; status: string; created_at: string }>("/jobs"),
   listJobs: () => get<JobListItem[]>("/jobs"),
+  // Deletes the job and all its files on the server (409 while an audit or training is queued/running).
+  deleteJob: (id: string) =>
+    fetch(`${BASE}/jobs/${id}`, { method: "DELETE", headers: authHeaders() }).then((r) => handle<{ ok: boolean }>(r)),
   getStatus: (id: string) =>
     get<{ job_id: string; status: string; error?: string; queue_position?: number | null }>(`/jobs/${id}/status`),
 

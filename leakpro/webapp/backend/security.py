@@ -39,7 +39,17 @@ Configuration (all optional, read from the environment at import time):
     >= 1). Default 5000. A client that falls further behind is told how many
     lines it missed.
 ``LEAKPRO_WEBAPP_MAX_UPLOAD_MB``
-    Per-file upload cap in megabytes. Default 2048.
+    Per-file upload cap in megabytes. Default 2048. Enforced while the request
+    body is received (``UploadLimitMiddleware``), before anything is spooled
+    to disk, and again while the file is copied into the job directory.
+``LEAKPRO_WEBAPP_MIN_FREE_GB``
+    Free disk space (GB) that uploads and server-side copies must leave on the
+    jobs volume; otherwise they get 507. Default 5. Multipart uploads are
+    spooled in ``<jobs dir>/.tmp`` (unless ``TMPDIR`` is set), so the reserve
+    covers them too.
+``LEAKPRO_WEBAPP_JOB_TTL_DAYS``
+    Delete jobs that have not changed for this many days (checked at startup
+    and hourly; queued or running jobs are kept). Default 0: never.
 ``LEAKPRO_WEBAPP_AUDIT_WORKERS``
     Audits that may run at the same time (integer >= 1). Default 1. Training
     always runs one model at a time, in its own worker, so it never blocks
@@ -57,8 +67,10 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
+import tempfile
 from pathlib import Path
-from typing import BinaryIO, Iterable
+from typing import BinaryIO, Callable, Iterable
 
 from fastapi import HTTPException
 
@@ -125,6 +137,30 @@ MAX_QUEUED = _int_env("LEAKPRO_WEBAPP_MAX_QUEUED", 8, minimum=1)
 
 #: Lines of each job's log kept in memory for the live log stream.
 LOG_LINES = _int_env("LEAKPRO_WEBAPP_LOG_LINES", 5000, minimum=1)
+
+
+def _float_env(name: str, default: float, minimum: float) -> float:
+    """Read a number setting, failing at startup if it is malformed."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}") from None
+    if not value >= minimum:  # also rejects NaN
+        raise RuntimeError(f"{name} must be >= {minimum}, got {raw}")
+    return value
+
+
+#: Free disk space that uploads and server-side copies must leave on the jobs volume.
+MIN_FREE_BYTES = int(_float_env("LEAKPRO_WEBAPP_MIN_FREE_GB", 5, minimum=0) * 1024 ** 3)
+
+#: Delete jobs not updated for this many days (0 = never, the default).
+JOB_TTL_DAYS = _float_env("LEAKPRO_WEBAPP_JOB_TTL_DAYS", 0, minimum=0)
+
+#: Slack on top of MAX_UPLOAD_BYTES for the multipart framing around the file.
+MULTIPART_OVERHEAD = 1024 * 1024
 
 #: The only paths served without authentication: the static SPA shell and its
 #: build assets. Everything else requires the bearer token, so a route added
@@ -253,36 +289,130 @@ def confine(candidate: str | Path, roots: Iterable[Path] | None = None) -> Path:
     )
 
 
-def save_upload(src: BinaryIO, dest: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> int:
-    """Stream an upload to ``dest``, aborting past ``max_bytes``.
+def save_upload(src: BinaryIO, dest: Path, max_bytes: int | None = None) -> int:
+    """Stream an upload to ``dest``, aborting past ``max_bytes`` (default: the upload cap).
 
-    Replaces bare ``shutil.copyfileobj``, which lets an unauthenticated caller
-    fill the server's disk.
+    Written to a temporary file next to ``dest`` and moved into place only when complete, so a
+    failed or oversized upload leaves the previous ``dest`` untouched (F-25). This is the second
+    line of defence: :class:`UploadLimitMiddleware` already stops an oversized request body while
+    it is being received.
     """
+    limit = MAX_UPLOAD_BYTES if max_bytes is None else max_bytes
+    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(4)}.part")
     written = 0
     try:
-        with open(dest, "wb") as out:
+        with open(tmp, "xb") as out:
             while True:
                 chunk = src.read(1024 * 1024)
                 if not chunk:
                     break
                 written += len(chunk)
-                if written > max_bytes:
+                if written > limit:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"Upload exceeds the {max_bytes // (1024 * 1024)} MB limit.",
+                        detail=f"Upload exceeds the {limit // (1024 * 1024)} MB limit.",
                     )
                 out.write(chunk)
-    except HTTPException:
-        dest.unlink(missing_ok=True)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
         raise
     return written
 
 
-def safe_copy(src: Path, dest: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> int:
-    """Size-capped copy of a server-side file into a job directory."""
+def safe_copy(src: Path, dest: Path, max_bytes: int | None = None) -> int:
+    """Size-capped copy of a server-side file into a job directory (atomic, like :func:`save_upload`)."""
     with open(src, "rb") as handle:
         return save_upload(handle, dest, max_bytes)
+
+
+# ---------------------------------------------------------------------------
+# Disk use
+# ---------------------------------------------------------------------------
+
+def check_free_space(expected_bytes: int, paths: Iterable[Path] = ()) -> None:
+    """Raise 507 unless writing ``expected_bytes`` leaves LEAKPRO_WEBAPP_MIN_FREE_GB free.
+
+    Checked on the jobs volume, the upload spool directory and any extra ``paths``.
+    """
+    seen = set()
+    for path in (JOBS_ROOT, Path(tempfile.gettempdir()), *paths):
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError:
+            continue  # not created yet: its parent volume is checked through JOBS_ROOT
+        if usage in seen:
+            continue
+        seen.add(usage)
+        if usage.free - max(0, expected_bytes) < MIN_FREE_BYTES:
+            raise HTTPException(
+                status_code=507,
+                detail=(f"Not enough free disk space on the server: this needs about "
+                        f"{expected_bytes / 1024 ** 2:.0f} MB, and "
+                        f"{MIN_FREE_BYTES / 1024 ** 3:g} GB must stay free (LEAKPRO_WEBAPP_MIN_FREE_GB)."),
+            )
+
+
+_UPLOAD_PATH = re.compile(r"^/jobs/[^/]+/upload/")
+
+
+class UploadLimitMiddleware:
+    """Enforce the upload cap while the request body is being received, not after it is on disk.
+
+    Starlette's multipart parser spools every file part to a temporary file before the endpoint
+    runs, with no size limit, so a check in the endpoint comes too late. For ``POST
+    /jobs/{id}/upload/...``:
+
+    - a ``Content-Length`` above the cap (plus multipart framing) gets 413 without reading the body,
+      and one that would eat into the free-space reserve gets 507;
+    - otherwise the body is counted as it arrives (this covers chunked uploads without
+      ``Content-Length``) and reading stops with 413 as soon as the count passes the cap.
+
+    Added inside the authentication middleware, so unauthenticated requests get 401 first.
+    """
+
+    def __init__(self, app: Callable) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:  # noqa: D102
+        if scope["type"] != "http" or scope["method"] != "POST" or not _UPLOAD_PATH.match(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+        limit = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD
+        length_header = dict(scope.get("headers") or []).get(b"content-length")
+        try:
+            length = int(length_header) if length_header is not None else None
+        except ValueError:
+            length = None
+        try:
+            if length is not None and length > limit:
+                raise _too_large()
+            check_free_space(length or 0)
+        except HTTPException as e:
+            from starlette.responses import JSONResponse  # noqa: PLC0415
+
+            await JSONResponse({"detail": e.detail}, status_code=e.status_code)(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive() -> dict:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    # Raised inside the body parser, before the endpoint runs; FastAPI turns it into
+                    # the 413 response. Nothing more of the body is read.
+                    raise _too_large()
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+def _too_large() -> HTTPException:
+    return HTTPException(status_code=413,
+                         detail=f"Upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
 
 
 # ---------------------------------------------------------------------------

@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
+import tempfile
 import threading
 import traceback
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -276,9 +278,12 @@ from .security import JOBS_ROOT as SECURITY_JOBS_ROOT
 from .security import (
     ALLOWED_ORIGINS,
     AUDIT_WORKERS,
+    JOB_TTL_DAYS,
     LOG_LINES,
     MAX_QUEUED,
+    UploadLimitMiddleware,
     bearer_from_header,
+    check_free_space,
     client_error,
     confine,
     origin_is_allowed,
@@ -356,6 +361,18 @@ def _job_status(job: dict) -> JobStatus:
         return JobStatus.pending
 
 
+async def _store_upload(file: UploadFile, dest: Path) -> None:
+    """Copy a received upload into the job directory, keeping the free-space reserve (507 otherwise)."""
+    check_free_space(file.size or 0, [dest.parent])
+    await run_in_threadpool(save_upload, file.file, dest)
+
+
+async def _store_copy(src: Path, dest: Path) -> None:
+    """Copy a server-side file into the job directory, keeping the free-space reserve (507 otherwise)."""
+    check_free_space(src.stat().st_size, [dest.parent])
+    await run_in_threadpool(safe_copy, src, dest)
+
+
 def _submit(kind: str, key: str, fn: Any) -> int:
     """Queue ``fn`` on the ``kind`` pool under ``key``; return its 1-based queue position.
 
@@ -418,6 +435,8 @@ def _save_job(job_id: str) -> None:
     job = _jobs.get(job_id)
     if job is None:
         return
+    # Last change to the job: LEAKPRO_WEBAPP_JOB_TTL_DAYS expires jobs by this.
+    job["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
     state_path = _job_dir(job_id) / "state.json"
     serializable: dict[str, Any] = {}
     for k, v in job.items():
@@ -472,10 +491,70 @@ def _load_jobs() -> None:
                 if isinstance(model, dict) and model.get("status") in ("queued", "training"):
                     model["status"] = "error"
                     model["error"] = "Backend restarted before training finished"
+            # Jobs saved before updated_at existed: the last write of state.json is the last change.
+            if not state.get("updated_at"):
+                state["updated_at"] = datetime.fromtimestamp(state_path.stat().st_mtime, tz=timezone.utc).isoformat()
             _jobs[job_id] = state
             _job_logs[job_id] = JobLog(LOG_LINES)
         except Exception:
             pass  # Skip corrupted state files
+
+
+def _job_busy(job_id: str) -> bool:
+    """True while the job's audit or any of its trainings is queued or running."""
+    if _job_status(_jobs.get(job_id, {})) in (JobStatus.queued, JobStatus.running):
+        return True
+    with _queue_lock:
+        return any(key == job_id or key.startswith(f"{job_id}/") for key, f in _futures.items() if not f.done())
+
+
+async def _delete_job(job_id: str) -> None:
+    """Forget a job and remove its directory (uploads, models, results). The caller checks it is idle."""
+    job_dir = _job_dir(job_id)
+    # The id comes from the URL (or a directory name): only ever a direct child of JOBS_ROOT.
+    if safe_name(job_id, "job_id") != job_id or job_dir.resolve().parent != JOBS_ROOT.resolve():
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    # Forget it first, on the event loop: no request can reach the job while its files go.
+    _jobs.pop(job_id, None)
+    _job_logs.pop(job_id, None)
+    if job_dir.is_dir() and not job_dir.is_symlink():
+        await run_in_threadpool(shutil.rmtree, job_dir)
+
+
+async def _expire_jobs() -> list[str]:
+    """Delete idle jobs not updated for LEAKPRO_WEBAPP_JOB_TTL_DAYS days (nothing if it is 0 / unset)."""
+    if JOB_TTL_DAYS <= 0:
+        return []
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(days=JOB_TTL_DAYS)
+    expired = []
+    for job_id, job in list(_jobs.items()):
+        try:
+            updated = datetime.fromisoformat(job.get("updated_at") or job.get("created_at") or "")
+        except ValueError:
+            continue  # no usable timestamp: never guess
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if updated >= cutoff or _job_busy(job_id):
+            continue
+        try:
+            await _delete_job(job_id)
+        except Exception:  # noqa: BLE001 - one bad job must not stop the sweep
+            _logger.exception("Could not delete expired job %s", job_id)
+            continue
+        _logger.info("Deleted job %s: not updated since %s (LEAKPRO_WEBAPP_JOB_TTL_DAYS=%g)",
+                     job_id, updated.isoformat(), JOB_TTL_DAYS)
+        expired.append(job_id)
+    return expired
+
+
+async def _expire_jobs_hourly() -> None:
+    """Run the TTL sweep at startup and then every hour."""
+    while True:
+        try:
+            await _expire_jobs()
+        except Exception:  # noqa: BLE001 - keep sweeping
+            _logger.exception("Job expiry sweep failed")
+        await asyncio.sleep(3600)
 
 
 @asynccontextmanager
@@ -483,10 +562,21 @@ async def lifespan(_app: FastAPI):
     _load_jobs()
     # Route print() output of training/audit threads to their own job's log (see joblog.py).
     joblog.install()
+    # Spool multipart uploads on the jobs volume, where the upload cap and the free-space reserve
+    # apply, instead of the system temp dir (often a RAM-backed tmpfs). TMPDIR still wins if set.
+    previous_tempdir = tempfile.tempdir
+    if not os.environ.get("TMPDIR"):
+        spool = JOBS_ROOT / ".tmp"
+        spool.mkdir(parents=True, exist_ok=True)
+        tempfile.tempdir = str(spool)
+    expiry = asyncio.create_task(_expire_jobs_hourly()) if JOB_TTL_DAYS > 0 else None
     _logger.info("\n%s", startup_banner())
     try:
         yield
     finally:
+        if expiry is not None:
+            expiry.cancel()
+        tempfile.tempdir = previous_tempdir
         joblog.uninstall()
 
 
@@ -506,6 +596,11 @@ async def _redact_http_exception(request: Request, exc: HTTPException):
         job_id = parts[2] if len(parts) > 2 and parts[1] == "jobs" and parts[2] in _jobs else None
         exc.detail = redact_paths(exc.detail, _job_dir(job_id) if job_id else None)
     return await http_exception_handler(request, exc)
+
+
+# Upload cap enforced while the body is received. Middleware added later wraps it, so the
+# authentication middleware below runs first: unauthenticated uploads get 401, never 413.
+app.add_middleware(UploadLimitMiddleware)
 
 
 @app.middleware("http")
@@ -591,6 +686,20 @@ async def get_status(job_id: str) -> dict:
             "queue_position": _queue_position("audit", job_id)}
 
 
+@app.delete("/jobs/{job_id}")
+async def delete_job(job_id: str) -> dict:
+    """Delete a job and everything stored for it (uploads, models, results, logs).
+
+    409 while its audit or a training is queued or running: cancel it or wait for it first.
+    """
+    _get_job(job_id)
+    if _job_busy(job_id):
+        raise HTTPException(status_code=409,
+                            detail="The job has an audit or training queued or running; cancel it or wait.")
+    await _delete_job(job_id)
+    return {"ok": True}
+
+
 # ---------------------------------------------------------------------------
 # Step 1 — Upload dataset
 # ---------------------------------------------------------------------------
@@ -604,7 +713,7 @@ _UNSUPPORTED_DATA_FORMAT = (
 async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
     job = _get_job(job_id)
     dest = _job_dir(job_id) / f"data{safe_suffix(file.filename)}"
-    await run_in_threadpool(save_upload, file.file, dest)
+    await _store_upload(file, dest)
     # Safe formats (.npz/.parquet/.csv/...) are converted here, at the trust
     # boundary, into a server-generated population .npz. Nothing is ever
     # unpickled; .pkl uploads are rejected by convert_upload.
@@ -633,6 +742,8 @@ async def set_data_path(job_id: str, body: dict) -> DataMeta:
         raise HTTPException(status_code=400, detail="Path does not exist")
     if not path.is_file():
         raise HTTPException(status_code=400, detail="Path is not a file")
+    # The conversion writes a copy of the dataset into the job directory.
+    check_free_space(path.stat().st_size, [_job_dir(job_id)])
     try:
         converted = await run_in_threadpool(convert_upload, path, _job_dir(job_id))
         if converted is None:
@@ -654,7 +765,7 @@ async def upload_dataset_handler(job_id: str, file: UploadFile) -> dict:
     """Upload a custom dataset_handler.py defining UserDataset."""
     _get_job(job_id)
     dest = _job_dir(job_id) / "dataset_handler.py"
-    await run_in_threadpool(save_upload, file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -668,7 +779,7 @@ async def set_dataset_handler_path(job_id: str, body: dict) -> dict:
     if not path.suffix == ".py":
         raise HTTPException(status_code=400, detail="Path must point to a .py file")
     dest = _job_dir(job_id) / "dataset_handler.py"
-    await run_in_threadpool(safe_copy, path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -692,7 +803,7 @@ async def set_handler_config(job_id: str, config: HandlerConfig) -> dict:
 async def upload_arch(job_id: str, file: UploadFile) -> dict:
     _get_job(job_id)
     dest = _job_dir(job_id) / "arch.py"
-    await run_in_threadpool(save_upload, file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -704,7 +815,7 @@ async def set_arch_path(job_id: str, body: dict) -> dict:
         raise HTTPException(status_code=400, detail="Path does not exist")
     # Copy into job dir
     dest = _job_dir(job_id) / "arch.py"
-    await run_in_threadpool(safe_copy, path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -712,7 +823,7 @@ async def set_arch_path(job_id: str, body: dict) -> dict:
 async def upload_handler(job_id: str, file: UploadFile) -> dict:
     _get_job(job_id)
     dest = _job_dir(job_id) / "handler.py"
-    await run_in_threadpool(save_upload, file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -723,7 +834,7 @@ async def set_handler_path(job_id: str, body: dict) -> dict:
     if not path.exists():
         raise HTTPException(status_code=400, detail="Path does not exist")
     dest = _job_dir(job_id) / "handler.py"
-    await run_in_threadpool(safe_copy, path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -749,7 +860,7 @@ async def upload_weights(job_id: str, model_name: str, file: UploadFile) -> dict
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_MODEL_FILE
-    await run_in_threadpool(save_upload, file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -759,7 +870,7 @@ async def upload_model_metadata(job_id: str, model_name: str, file: UploadFile) 
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_METADATA_FILE
-    await run_in_threadpool(save_upload, file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -774,7 +885,7 @@ async def set_model_metadata_path(job_id: str, body: dict) -> dict:
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_METADATA_FILE
-    await run_in_threadpool(safe_copy, path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -837,7 +948,7 @@ async def set_weights_path(job_id: str, body: dict) -> dict:
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_MODEL_FILE
-    await run_in_threadpool(safe_copy, path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "path": str(dest)}
 
 

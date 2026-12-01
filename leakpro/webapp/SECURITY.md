@@ -25,12 +25,24 @@ in formats that cannot run code (see below). Nothing in the backend uses
 | Bearer token on every `/jobs` route | generated per run, printed at startup | `LEAKPRO_WEBAPP_TOKEN` |
 | CORS + WebSocket origin allowlist | `localhost:5173`, `localhost:8000` | `LEAKPRO_WEBAPP_ORIGINS` |
 | Server-side path endpoints confined | `<repo>/examples`; the job store, upload spool and cache are always refused | `LEAKPRO_WEBAPP_DATA_ROOTS` |
-| Upload size cap | 2048 MB | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` |
+| Upload size cap, enforced while the body is received (after authentication) | 2048 MB | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` |
+| Free disk space kept by uploads and copies (`507` otherwise) | 5 GB | `LEAKPRO_WEBAPP_MIN_FREE_GB` |
+| Automatic deletion of old jobs | off | `LEAKPRO_WEBAPP_JOB_TTL_DAYS` |
 | Concurrent audits | 1 (values > 1 unsafe until jobs run in separate processes) | `LEAKPRO_WEBAPP_AUDIT_WORKERS` |
 | Waiting trainings / audits | 8 each, then `429` | `LEAKPRO_WEBAPP_MAX_QUEUED` |
 | Docker port binding | `127.0.0.1` only | `docker-compose.yml` |
 
 All settings are described in [README.md](README.md#configuration).
+
+Uploads: the size cap is checked while the request body arrives (and from
+`Content-Length` before it arrives), so an oversized upload is stopped before
+it is spooled to disk; the authentication check runs before that, so an
+unauthenticated client gets `401` without the server storing anything. The
+bundled nginx streams `/jobs` request bodies to the backend
+(`proxy_request_buffering off`) instead of buffering them first. Multipart
+spool files live on the jobs volume, and every upload or server-side copy must
+leave `LEAKPRO_WEBAPP_MIN_FREE_GB` free. Jobs can be deleted
+(`DELETE /jobs/{id}`, or automatically after `LEAKPRO_WEBAPP_JOB_TTL_DAYS`).
 
 Training and audits run in separate worker pools, so queued trainings cannot
 keep an audit from starting. Waiting work can be cancelled; work that has
