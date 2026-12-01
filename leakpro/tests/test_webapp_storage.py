@@ -202,6 +202,84 @@ class TestDeleteJob(_WithClient):
         assert self.client.delete(f"/jobs/{job_id}", headers=self.auth).status_code == 200
 
 
+    def test_failed_removal_never_brings_the_job_back(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """rmtree fails part-way: the job is gone anyway, is not restored at restart, and is cleaned up then."""
+        import shutil
+
+        job_id = self.new_job()
+
+        def failing_rmtree(path: object, *a: object, **k: object) -> None:
+            raise OSError(39, "Directory not empty", str(path))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(shutil, "rmtree", failing_rmtree)
+            assert self.client.delete(f"/jobs/{job_id}", headers=self.auth).status_code == 200
+        assert job_id not in self.main._jobs and not (self.jobs_root / job_id).exists()
+        tombstones = [p for p in self.jobs_root.iterdir() if p.name.startswith(".deleted-")]
+        assert len(tombstones) == 1 and (tombstones[0] / "state.json").exists()
+
+        self.main._load_jobs()  # the next startup
+        assert job_id not in self.main._jobs
+        assert not tombstones[0].exists()
+
+    def test_failed_rename_keeps_the_job(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """When the directory cannot even be renamed, nothing changes and the error propagates."""
+        job_id = self.new_job()
+
+        def failing_rename(self: Path, target: object) -> None:
+            raise PermissionError(13, "Permission denied")
+
+        with monkeypatch.context() as patch, pytest.raises(PermissionError):
+            patch.setattr(Path, "rename", failing_rename)
+            asyncio.run(self.main._delete_job(job_id))
+        assert job_id in self.main._jobs and (self.jobs_root / job_id / "state.json").exists()
+
+
+class TestSaveJob(_WithClient):
+    """state.json is replaced atomically, so concurrent saves never leave a corrupt file."""
+
+    def test_concurrent_saves_leave_valid_json(self: Self) -> None:
+        import threading
+
+        job_id = self.new_job()
+        job = self.main._jobs[job_id]
+        job["models"] = [{"name": f"m{i}", "status": "queued", "blob": "x" * 5000} for i in range(20)]
+        start = threading.Barrier(8)
+
+        def saver(n: int) -> None:
+            start.wait(5)
+            for i in range(30):
+                job["note"] = f"{n}-{i}" * (n + 1)  # files of different lengths, as with real saves
+                self.main._save_job(job_id)
+
+        threads = [threading.Thread(target=saver, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        state = json.loads((self.jobs_root / job_id / "state.json").read_text())
+        assert len(state["models"]) == 20
+        assert not list((self.jobs_root / job_id).glob(".state.*"))  # no temporary files left
+
+
+class TestRemoveModel(_WithClient):
+    """DELETE /jobs/{id}/models/{name} refuses a model that is still queued or training."""
+
+    def test_queued_or_training_model_is_409(self: Self) -> None:
+        job_id = self.new_job()
+        self.main._jobs[job_id]["models"] = [{"name": "m1", "status": "queued"}]
+        pending: Future = Future()  # a training that has not finished
+        self.main._futures[f"{job_id}/m1"] = pending
+        try:
+            res = self.client.delete(f"/jobs/{job_id}/models/m1", headers=self.auth)
+            assert res.status_code == 409, res.text
+            assert [m["name"] for m in self.main._jobs[job_id]["models"]] == ["m1"]
+        finally:
+            del self.main._futures[f"{job_id}/m1"]
+        assert self.client.delete(f"/jobs/{job_id}/models/m1", headers=self.auth).status_code == 200
+        assert self.main._jobs[job_id]["models"] == []
+
+
 class TestExpiry(_WithClient):
     """LEAKPRO_WEBAPP_JOB_TTL_DAYS deletes idle jobs not updated for that long (off by default)."""
 

@@ -28,11 +28,13 @@ export default function Step4Models({ jobId, onDone, initialModels }: Props) {
   const [showTrain, setShowTrain] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
-  // The log stream then reports __TRAIN_DONE__<name>|cancelled, which marks the model as failed.
+  // Mark the model as failed here: a training socket that is open also gets
+  // __TRAIN_DONE__<name>|cancelled, but there may be none (e.g. after a page reload).
   const cancelTraining = async (name: string) => {
     setCancelError(null);
     try {
       await api.cancelTraining(jobId, name);
+      updateModel(name, { status: "error" });
     } catch (e) {
       setCancelError(`${name}: ${errorDetail(e)}`);  // 409: it started in the meantime
     }
@@ -101,7 +103,9 @@ export default function Step4Models({ jobId, onDone, initialModels }: Props) {
           {cancelError && <p className="text-sm text-red-500">{cancelError}</p>}
           {models.map((m) => <ModelCard key={m.name} model={m}
             onCancel={m.status === "queued" ? () => cancelTraining(m.name) : undefined}
-            onRemove={() => { api.removeModel(jobId, m.name); setModels(prev => prev.filter(x => x.name !== m.name)); }} />)}
+            // A queued or running training would still run and bring the model back: cancel it first.
+            onRemove={m.status === "queued" || m.status === "training" ? undefined
+              : () => { api.removeModel(jobId, m.name); setModels(prev => prev.filter(x => x.name !== m.name)); }} />)}
         </div>
       )}
 
@@ -407,7 +411,7 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
     // whole batch has settled — otherwise later models' __METRICS__ (and their plots) are dropped.
     let doneCount = 0;
 
-    const ws = new WebSocket(logsSocketUrl(jobId, since));
+    const ws = new WebSocket(logsSocketUrl(jobId, since, "train"));
     wsRef.current = ws;
 
     const finish = () => {
@@ -772,7 +776,7 @@ const TRAINED_LABEL: Record<ModelEntry["status"], string> = {
   error: "Training failed or cancelled",
 };
 
-function ModelCard({ model, onRemove, onCancel }: { model: ModelEntry; onRemove: () => void; onCancel?: () => void }) {
+function ModelCard({ model, onRemove, onCancel }: { model: ModelEntry; onRemove?: () => void; onCancel?: () => void }) {
   const badge = STATUS_BADGE[model.status];
   return (
     <div className="flex items-center gap-4 p-4 rounded-xl border border-slate-200 dark:border-surface-border bg-slate-50/50 dark:bg-surface/50">
@@ -792,9 +796,11 @@ function ModelCard({ model, onRemove, onCancel }: { model: ModelEntry; onRemove:
           Cancel
         </button>
       )}
-      <button onClick={onRemove} className="text-slate-400 hover:text-red-500 transition-colors">
-        <span className="material-symbols-outlined text-base">close</span>
-      </button>
+      {onRemove && (
+        <button onClick={onRemove} className="text-slate-400 hover:text-red-500 transition-colors">
+          <span className="material-symbols-outlined text-base">close</span>
+        </button>
+      )}
     </div>
   );
 }

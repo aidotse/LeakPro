@@ -73,6 +73,11 @@ class TestRedaction:
 
         text = "see https://github.com/aidotse/LeakPro/blob/main/MIGRATING_FROM_PICKLE.md; a/b and 1/2"
         assert redact_paths(text) == text
+        # The division operators in Python's own error messages are not paths.
+        for text in ("unsupported operand type(s) for /: 'str' and 'int'",
+                     "unsupported operand type(s) for //: 'int' and 'str'", "a / b", "a // b"):
+            assert redact_paths(text) == text
+        assert redact_paths("//host/share/x.pt") == "<server path>"
 
     def test_truncation_and_newlines(self: Self) -> None:
         """Messages are one line and bounded."""
@@ -225,6 +230,25 @@ class TestEndpointErrors(_WithClient):
         for block in res.json()["results"][0]["measured"].values():
             _assert_client_safe(block["error"], caplog)
 
+    def test_results_routine_errors_are_not_logged_as_errors(self: Self, monkeypatch: pytest.MonkeyPatch,
+                                                            caplog: pytest.LogCaptureFixture) -> None:
+        """/results: an operating point no attack reaches is reported, without an ERROR record per request."""
+        import leakpro.risk
+        from leakpro.risk.vulnerability import UnresolvableOperatingPointError
+
+        def unresolvable(*_a: object, **_k: object) -> None:
+            raise UnresolvableOperatingPointError(f"no attack reaches this FPR (see {SECRET})")
+
+        job_id = self._done_job()
+        monkeypatch.setattr(leakpro.risk, "measure_strongest", unresolvable)
+        caplog.set_level(logging.DEBUG, logger="leakpro.webapp")
+        res = self.client.get(f"/jobs/{job_id}/results", headers=self.auth)
+        assert res.status_code == 200, res.text
+        for alpha, block in res.json()["results"][0]["measured"].items():
+            assert block["error"] == (f"Cannot measure at alpha={alpha}: UnresolvableOperatingPointError: "
+                                      "no attack reaches this FPR (see <server path>)")
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING], caplog.text
+
     def test_risk(self: Self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
         """/risk: per-model errors are cleaned."""
         import leakpro.risk
@@ -329,3 +353,31 @@ class TestUserCodeErrors(_WithClient):
 
         train_log = (self.jobs_root / job_id / "models" / "m1" / "train.log").read_text()
         assert "Traceback (most recent call last)" in train_log and str(self.jobs_root / job_id) in train_log
+
+
+def test_check_runner_without_leakpro_reports_it(tmp_path: Path) -> None:
+    """The /check subprocess cannot import leakpro: a clear JSON error, not 'produced no result'."""
+    import subprocess
+    import sys
+
+    from leakpro.webapp.backend.checker import _RUNNER_SCRIPT
+
+    runner = tmp_path / "_leakpro_check_runner.py"
+    runner.write_text(_RUNNER_SCRIPT)
+    # Hide leakpro from the subprocess, as when the backend runs from a checkout that is not installed.
+    launcher = (
+        "import runpy, sys\n"
+        "class _NoLeakpro:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'leakpro' or name.startswith('leakpro.'):\n"
+        "            raise ModuleNotFoundError(\"No module named 'leakpro'\", name='leakpro')\n"
+        "sys.meta_path.insert(0, _NoLeakpro())\n"
+        "sys.argv = sys.argv[1:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    out = subprocess.run([sys.executable, "-c", launcher, str(runner), str(tmp_path / "arch.py"), "none", "[2]",  # noqa: S603
+                          "none", str(tmp_path)], capture_output=True, text=True, timeout=120)
+    result = json.loads(out.stdout.strip())
+    assert result["ok"] is False
+    assert "could not import leakpro (ModuleNotFoundError: leakpro)" in result["error"], result
+    assert str(tmp_path) not in result["error"]

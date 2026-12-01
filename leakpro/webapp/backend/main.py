@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -271,6 +272,7 @@ from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json, save_json
 
 from .checker import run_check
+from .errors import describe_exception
 from .dataio import convert_upload, load_dataset, read_sample
 from . import joblog
 from .joblog import JobLog
@@ -431,25 +433,51 @@ def _cancel_waiting(kind: str, key: str) -> bool | None:
 # Job state persistence — survives backend restarts
 # ---------------------------------------------------------------------------
 
+# One lock per job serialises its state.json writes: the event loop and a worker thread both save
+# a job (e.g. /train saves right after submitting while an idle worker already marks it training).
+_save_locks: dict[str, threading.Lock] = {}
+_save_locks_guard = threading.Lock()
+
+
+def _save_lock(job_id: str) -> threading.Lock:
+    with _save_locks_guard:
+        return _save_locks.setdefault(job_id, threading.Lock())
+
+
 def _save_job(job_id: str) -> None:
-    """Write job state to state.json so it survives backend restarts."""
+    """Write job state to state.json so it survives backend restarts.
+
+    The state is written to a temporary file in the job directory and renamed over state.json, under
+    the job's save lock, so a reader or a crash never sees a half-written file.
+    """
     job = _jobs.get(job_id)
     if job is None:
         return
-    # Last change to the job: LEAKPRO_WEBAPP_JOB_TTL_DAYS expires jobs by this.
-    job["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
-    state_path = _job_dir(job_id) / "state.json"
-    serializable: dict[str, Any] = {}
-    for k, v in job.items():
-        if isinstance(v, JobStatus):
-            serializable[k] = v.value
-        elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
-            serializable[k] = v
-    try:
-        with open(state_path, "w") as f:
-            json.dump(serializable, f, indent=2)
-    except Exception:
-        pass  # Never crash a request just because we couldn't save
+    with _save_lock(job_id):
+        # Last change to the job: LEAKPRO_WEBAPP_JOB_TTL_DAYS expires jobs by this.
+        job["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
+        job_dir = _job_dir(job_id)
+        tmp_path: str | None = None
+        try:
+            serializable: dict[str, Any] = {}
+            for k, v in list(job.items()):
+                if isinstance(v, JobStatus):
+                    serializable[k] = v.value
+                elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
+                    serializable[k] = v
+            text = json.dumps(serializable, indent=2)
+            fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".state.", suffix=".tmp")
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.replace(tmp_path, job_dir / "state.json")
+            tmp_path = None
+        except Exception:
+            _logger.warning("Could not save the state of job %s", job_id, exc_info=True)
+            # Never crash a request just because we couldn't save
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
 
 
 def _write_train_log_only(log_file: Any, text: str) -> None:
@@ -466,6 +494,11 @@ def _write_train_log_only(log_file: Any, text: str) -> None:
 def _load_jobs() -> None:
     """On startup, restore all persisted jobs from state.json files."""
     for job_dir in JOBS_ROOT.iterdir():
+        if job_dir.name.startswith(_DELETED_PREFIX):
+            # A deleted job whose files could not all be removed at the time: finish the removal.
+            if job_dir.is_dir() and not job_dir.is_symlink():
+                shutil.rmtree(job_dir, ignore_errors=True)
+            continue
         if not job_dir.is_dir():
             continue
         state_path = job_dir / "state.json"
@@ -509,17 +542,36 @@ def _job_busy(job_id: str) -> bool:
         return any(key == job_id or key.startswith(f"{job_id}/") for key, f in _futures.items() if not f.done())
 
 
+# Prefix of a deleted job's directory while its files are removed; _load_jobs never restores one.
+_DELETED_PREFIX = ".deleted-"
+
+
 async def _delete_job(job_id: str) -> None:
-    """Forget a job and remove its directory (uploads, models, results). The caller checks it is idle."""
+    """Forget a job and remove its directory (uploads, models, results). The caller checks it is idle.
+
+    The directory is first renamed to ``.deleted-<id>-<random>`` and the job forgotten, both on the
+    event loop, so no request can reach the job while its files go and a failed removal can never
+    bring the job back: what is left of a tombstone is removed at the next startup. Only a failed
+    rename (the job stays as it was) raises.
+    """
     job_dir = _job_dir(job_id)
     # The id comes from the URL (or a directory name): only ever a direct child of JOBS_ROOT.
     if safe_name(job_id, "job_id") != job_id or job_dir.resolve().parent != JOBS_ROOT.resolve():
         raise HTTPException(status_code=400, detail="Invalid job id")
-    # Forget it first, on the event loop: no request can reach the job while its files go.
+    tombstone = None
+    if job_dir.is_dir() and not job_dir.is_symlink():
+        tombstone = JOBS_ROOT / f"{_DELETED_PREFIX}{job_id}-{uuid.uuid4().hex[:8]}"
+        job_dir.rename(tombstone)
     _jobs.pop(job_id, None)
     _job_logs.pop(job_id, None)
-    if job_dir.is_dir() and not job_dir.is_symlink():
-        await run_in_threadpool(shutil.rmtree, job_dir)
+    with _save_locks_guard:
+        _save_locks.pop(job_id, None)
+    if tombstone is not None:
+        try:
+            await run_in_threadpool(shutil.rmtree, tombstone)
+        except OSError:
+            _logger.warning("Could not remove all files of deleted job %s (%s); retrying at the next startup",
+                            job_id, tombstone.name, exc_info=True)
 
 
 async def _expire_jobs() -> list[str]:
@@ -1012,8 +1064,12 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
 
 @app.delete("/jobs/{job_id}/models/{model_name}")
 async def remove_model(job_id: str, model_name: str) -> dict:
-    """Remove a model entry from the job state."""
+    """Remove a model entry from the job state (409 while it is queued or training: cancel it first)."""
     job = _get_job(job_id)
+    training = _futures.get(f"{job_id}/{model_name}")
+    if training is not None and not training.done():
+        raise HTTPException(status_code=409,
+                            detail=f"Model {model_name} is queued or training; cancel it or wait for it first.")
     job["models"] = [m for m in job.get("models", []) if m["name"] != model_name]
     _save_job(job_id)
     return {"ok": True}
@@ -1515,7 +1571,7 @@ def _train_test_gap(model: dict) -> float | None:
     return float(model["train_accuracy"]) - float(model["test_accuracy"])
 
 
-def _measured_blocks(model: dict) -> dict[str, dict]:
+def _measured_blocks(model: dict, job_dir: Path | None = None) -> dict[str, dict]:
     """The measured block per operating point for one stored model, through the library's own path.
 
     This is what the results view shows before a use case is declared, and it is computed by
@@ -1541,8 +1597,13 @@ def _measured_blocks(model: dict) -> dict[str, dict]:
                                                                    dp_epsilon=model.get("target_epsilon"))
             blocks[str(alpha)] = {"measured": measured.model_dump(), "skipped": skipped,
                                   "below_chance": below_chance}
+        except ValueError as e:
+            # Routine: no attack reaches this operating point (inverted, unresolvable, ...). The message
+            # is the whole story, so no traceback in the server log on every results request.
+            _logger.debug("Cannot measure at alpha=%s: %s", alpha, e)
+            blocks[str(alpha)] = {"error": f"Cannot measure at alpha={alpha}: {describe_exception(e, job_dir)}"}
         except Exception as e:  # noqa: BLE001 - surfaced per operating point rather than failing the request
-            blocks[str(alpha)] = {"error": client_error(e, f"Cannot measure at alpha={alpha}")}
+            blocks[str(alpha)] = {"error": client_error(e, f"Cannot measure at alpha={alpha}", job_dir)}
     return blocks
 
 
@@ -1558,7 +1619,7 @@ async def get_results(job_id: str) -> dict:
         r["job_id"] = job_id
     # The measured blocks go on copies: they are derived, so they are never persisted with the job.
     # Computing them walks every attack's ROC data: in a worker thread, not on the event loop.
-    measured = await run_in_threadpool(lambda: [_measured_blocks(r) for r in results])
+    measured = await run_in_threadpool(lambda: [_measured_blocks(r, _job_dir(job_id)) for r in results])
     return {"job_id": job_id, "results": [{**r, "measured": m} for r, m in zip(results, measured)]}
 
 
@@ -1715,6 +1776,10 @@ async def log_stream(websocket: WebSocket, job_id: str) -> None:
         cursor = max(0, int(websocket.query_params.get("since", "0")))
     except ValueError:
         cursor = 0
+    # ?kind=train: a training socket. Training never changes the job (audit) status, so such a
+    # socket follows the log only and stays open until the client closes it (after its batch's
+    # last __TRAIN_DONE__), even on a job whose audit is done or failed.
+    follow_status = websocket.query_params.get("kind") != "train"
     disconnected = asyncio.ensure_future(_wait_for_disconnect(websocket))
     last_status: JobStatus | None = None
 
@@ -1733,13 +1798,13 @@ async def log_stream(websocket: WebSocket, job_id: str) -> None:
             if job is None:  # deleted while streaming
                 await websocket.close(code=4004)
                 return
-            status = _job_status(job)
+            status = _job_status(job) if follow_status else None
             if status in (JobStatus.done, JobStatus.failed):
                 await send_new_lines()  # lines written between the read and the status change
                 await websocket.send_text(f"__STATUS__{status.value}")
                 break
             # queued -> running, or back to pending when a queued audit is cancelled
-            if status != last_status:
+            if status is not None and status != last_status:
                 await websocket.send_text(f"__STATUS__{status.value}")
                 last_status = status
             # Wake on the next line; the timeout re-checks the status. Never busy-polls the loop.

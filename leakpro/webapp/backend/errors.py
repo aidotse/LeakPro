@@ -42,8 +42,10 @@ PathLike = Union[str, Path]
 
 # An absolute POSIX path: a "/" that starts a token (start of text, after whitespace, a quote, a
 # bracket, "=" or ","), followed by path characters. The lookbehind keeps URLs
-# ("https://host/a/b"), relative paths ("a/b") and fractions ("1/2") intact.
-_POSIX_PATH = re.compile(r"(?<![\w.~:/\\-])/[^\s'\"`<>|,;()\[\]{}]*")
+# ("https://host/a/b"), relative paths ("a/b") and fractions ("1/2") intact; the lookahead (a name
+# character right after the "/", or after "//") keeps the operators "/" and "//" in messages such
+# as "unsupported operand type(s) for /: 'str' and 'int'" intact.
+_POSIX_PATH = re.compile(r"(?<![\w.~:/\\-])/(?=/?[\w.~$@+-])[^\s'\"`<>|,;()\[\]{}]*")
 # A Windows drive path ("C:\Users\x" or "C:/Users/x"), not preceded by a word character.
 _WINDOWS_PATH = re.compile(r"(?<![\w])[A-Za-z]:[\\/][^\s'\"`<>|,;()\[\]{}]*")
 _WHITESPACE = re.compile(r"\s+")
@@ -102,9 +104,17 @@ def clean_message(text: str, job_dir: Optional[PathLike] = None, limit: int = MA
     return cleaned
 
 
-def _exception_line(exc: BaseException, job_dir: Optional[PathLike]) -> str:
+def describe_exception(exc: BaseException, job_dir: Optional[PathLike] = None) -> str:
+    """``"<ExceptionType>: <cleaned message>"`` (just the type for an empty message), without logging.
+
+    For expected, routine failures whose message is the whole story; use :func:`client_error` when
+    the traceback should be kept in the server log.
+    """
     message = clean_message(str(exc), job_dir)
     return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+
+
+_exception_line = describe_exception
 
 
 def _inside(filename: str, job_dir: Path, exclude: set[Path]) -> Optional[str]:

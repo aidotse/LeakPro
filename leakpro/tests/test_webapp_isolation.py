@@ -150,6 +150,39 @@ class TestLogRouting:
             assert not any("server" in line for line in lines), lines
 
 
+class TestRoutedStream:
+    """The stdout router sends whole lines to a job's log and behaves like stdout otherwise."""
+
+    def test_print_with_several_arguments_is_one_line(self: Self) -> None:
+        """print() writes each argument separately; the job log still gets one line per print."""
+        from leakpro.webapp.backend import joblog
+
+        stream = joblog.ThreadRoutedStream(io.StringIO())
+        lines: list[str] = []
+        joblog.set_sink(lines.append)
+        try:
+            print("epoch", 3, "loss", 0.12, file=stream)  # noqa: T201
+            print("progress", end="", file=stream, flush=True)  # noqa: T201
+            print(" 50%", file=stream)  # noqa: T201
+            print("no newline yet", end="", file=stream)  # noqa: T201
+            assert lines == ["epoch 3 loss 0.12", "progress 50%"]
+        finally:
+            joblog.set_sink(None)
+        assert lines == ["epoch 3 loss 0.12", "progress 50%", "no newline yet"]  # flushed when the sink goes
+
+    def test_other_attributes_come_from_the_original_stream(self: Self) -> None:
+        """buffer, reconfigure, line_buffering, ... are the real stdout's."""
+        from leakpro.webapp.backend import joblog
+
+        original = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        stream = joblog.ThreadRoutedStream(original)
+        assert stream.buffer is original.buffer
+        stream.reconfigure(line_buffering=True)
+        assert stream.line_buffering is True
+        with pytest.raises(AttributeError):
+            stream.no_such_attribute  # noqa: B018
+
+
 class TestBroadcast:
     """Every WebSocket on a job gets every line, in order, with history."""
 
@@ -169,8 +202,9 @@ class TestBroadcast:
     def _new_job(self: Self) -> str:
         return self.client.post("/jobs", headers={"Authorization": f"Bearer {self.token}"}).json()["job_id"]
 
-    def _connect(self: Self, job_id: str, since: int | None = None):  # noqa: ANN202
-        query = f"?token={self.token}" + (f"&since={since}" if since is not None else "")
+    def _connect(self: Self, job_id: str, since: int | None = None, kind: str | None = None):  # noqa: ANN202
+        query = (f"?token={self.token}" + (f"&since={since}" if since is not None else "")
+                 + (f"&kind={kind}" if kind else ""))
         return self.client.websocket_connect(f"/jobs/{job_id}/logs{query}")
 
     @staticmethod
@@ -229,6 +263,21 @@ class TestBroadcast:
         with self._connect(job_id) as ws:
             assert ws.receive_text() == "last line"
             assert ws.receive_text() == "__STATUS__done"
+
+    @pytest.mark.parametrize("status", ["done", "failed"])
+    def test_training_socket_streams_on_finished_job(self: Self, status: str) -> None:
+        """?kind=train follows the log only: training after a finished audit still streams."""
+        from leakpro.webapp.backend.models import JobStatus
+
+        job_id = self._new_job()
+        self.main._jobs[job_id]["status"] = JobStatus(status)
+        log = self.main._job_logs[job_id]
+        since = log.seq
+        with self._connect(job_id, since=since, kind="train") as ws:
+            log.append("__TRAIN_START__m1")
+            log.append("__TRAIN_DONE__m1|ready")
+            assert ws.receive_text() == "__TRAIN_START__m1"
+            assert ws.receive_text() == "__TRAIN_DONE__m1|ready"
 
 
 def test_startup_banner_states_trust_model() -> None:

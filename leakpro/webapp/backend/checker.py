@@ -38,7 +38,17 @@ data_shape = json.loads(shape_json)
 
 # Client-visible errors keep only the frames in the operator's own files (relative to the job
 # directory) and redact every other path; the full traceback goes to stderr, which the server logs.
-from leakpro.webapp.backend.errors import clean_message, format_user_traceback
+try:
+    from leakpro.webapp.backend.errors import clean_message, format_user_traceback
+except Exception as _ie:
+    # Without leakpro there is no path cleaning: report only the type and the missing module name.
+    traceback.print_exc()
+    _missing = getattr(_ie, "name", None)
+    print(json.dumps({"ok": False, "error": (
+        f"The compatibility check could not import leakpro ({type(_ie).__name__}"
+        + (f": {_missing}" if _missing else "")
+        + "); install leakpro in the Python environment the webapp backend runs in.")}))
+    sys.exit(0)
 
 try:
     spec = importlib.util.spec_from_file_location("user_arch", arch_path)
