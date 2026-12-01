@@ -96,6 +96,19 @@ def test_tabular_roundtrip_with_json_params(tmp_path: Path) -> None:
     assert pop.params["shape"] == [2, 2]  # tuples come back as lists (JSON)
 
 
+def test_arrays_nested_in_list_and_dict_params_come_back_as_arrays(tmp_path: Path) -> None:
+    """stats=[mean, std] must not come back as nested Python lists."""
+    stats = [torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0])]
+    pop = _roundtrip(tmp_path, np.ones((2, 2)), np.zeros(2), stats=stats, pair=(np.arange(3), "label"),
+                     scaler={"mean": np.array([0.5, 1.5]), "kind": "standard", "ragged": [np.arange(2), np.arange(3)]})
+    assert isinstance(pop.params["stats"], list)
+    assert all(isinstance(t, torch.Tensor) for t in pop.params["stats"])
+    assert torch.equal(torch.zeros(2) - pop.params["stats"][0], -stats[0])
+    assert np.array_equal(pop.params["pair"][0], np.arange(3)) and pop.params["pair"][1] == "label"
+    assert np.array_equal(pop.params["scaler"]["mean"], [0.5, 1.5]) and pop.params["scaler"]["kind"] == "standard"
+    assert [len(a) for a in pop.params["scaler"]["ragged"]] == [2, 3]
+
+
 def test_time_series_roundtrip(tmp_path: Path) -> None:
     data = torch.randn(7, 24, 3)
     targets = torch.randn(7, 6, 3)
@@ -333,6 +346,31 @@ def test_load_state_dict_refuses_pkl_name(tmp_path: Path) -> None:
         load_state_dict(path)
 
 
+def test_load_state_dict_reports_io_and_truncation_errors_as_such(tmp_path: Path) -> None:
+    """Only a weights_only refusal gets the "re-save model.state_dict()" migration hint."""
+    with pytest.raises(FileNotFoundError):
+        load_state_dict(tmp_path / "missing.pt")
+    (tmp_path / "a_dir.pt").mkdir()
+    with pytest.raises(IsADirectoryError):  # an OSError, passed through unwrapped
+        load_state_dict(tmp_path / "a_dir.pt")
+    path = tmp_path / "truncated.pt"
+    torch.save({"w": torch.ones(100)}, path)
+    path.write_bytes(path.read_bytes()[:50])
+    with pytest.raises(ValueError, match="truncated") as info:
+        load_state_dict(path)
+    assert "state_dict()" not in str(info.value)
+
+
+def test_save_state_dict_keeps_namedtuples(tmp_path: Path) -> None:
+    from collections import namedtuple
+
+    point = namedtuple("Point", ["x", "y"])
+    with mock.patch("leakpro.utils.safe_io.torch.save") as fake_save:  # inspect what would be written
+        save_state_dict({"meta": point(torch.ones(1), torch.zeros(2))}, tmp_path / "ckpt.pt")
+    saved = fake_save.call_args.args[0]["meta"]
+    assert type(saved) is point and saved.x.shape == (1,) and saved.y.shape == (2,)
+
+
 # ---------------------------------------------------------------------------------------------------
 # JSON metadata
 # ---------------------------------------------------------------------------------------------------
@@ -393,11 +431,25 @@ def test_metadata_roundtrips_tensors_dtypes_devices_and_torch_nn_objects(tmp_pat
     assert params["empty"].shape == (0, 3) and params["half"].dtype == torch.bfloat16
 
 
+def test_metadata_roundtrips_builtin_activations(tmp_path: Path) -> None:
+    """F.gelu/F.softplus are C builtins (module torch._C._nn); torch.tanh/sigmoid live in torch."""
+    import torch.nn.functional as F  # noqa: N812
+
+    fns = {"gelu": F.gelu, "softplus": F.softplus, "tanh": torch.tanh, "sigmoid": torch.sigmoid, "silu": F.silu}
+    path = tmp_path / "model_metadata.json"
+    save_json(_metadata(init_params=fns), path)
+    loaded = load_json(path, MIAMetaDataSchema).init_params
+    assert all(loaded[name] is fn for name, fn in fns.items())
+
+
 @pytest.mark.parametrize("path", [
     "os:system",                             # outside torch.nn: never imported
     "torch.serialization:load",
     "torch.nn.functional:torch.load",        # reached through a re-export
     "torch.nn.functional:__builtins__",
+    "torch:load",                            # top-level torch: allow-listed functions only
+    "torch:from_file",
+    "torch._C._nn:gelu",                     # private module
 ])
 def test_metadata_refuses_forged_object_references(path: str) -> None:
     text = _metadata().model_dump_json().replace(
@@ -405,6 +457,12 @@ def test_metadata_refuses_forged_object_references(path: str) -> None:
     assert path in text
     with pytest.raises(ValueError, match="not a torch.nn class or function|cannot find"):
         MIAMetaDataSchema.model_validate_json(text)
+
+
+def test_metadata_rejects_non_allowlisted_torch_functions() -> None:
+    for fn in (torch.load, torch.save, torch.manual_seed):
+        with pytest.raises(ValueError, match="not JSON-representable"):
+            _metadata(init_params={"f": fn})
 
 
 def test_metadata_nan_and_inf_survive_a_roundtrip(tmp_path: Path) -> None:
@@ -548,11 +606,84 @@ def test_unresolvable_collate_fails_when_a_loader_is_built_not_at_startup() -> N
     """Attacks with their own loaders (LLM) still run; rebuilding the training loader fails loudly."""
     handler = _bare_mia_handler()
     handler.target_model_metadata = _metadata(
-        data_loader=DataLoaderConfig(params={"batch_size": 2}, collate_fn="train:CausalLMCollate"))
+        data_loader=DataLoaderConfig(params={"batch_size": 2}, collate_fn="train:pad_batch"))
     handler._load_dataloader_params(None)  # warns, does not raise
     assert handler.collate_fn is None
     with pytest.raises(ValueError, match="custom DataLoader collate_fn"):
         handler.get_dataloader(np.arange(2))
+
+
+def test_pytorch_default_collates_are_not_recorded() -> None:
+    """batch_size=None makes the DataLoader use default_convert; that is PyTorch's default, not custom."""
+    from leakpro.utils.conversion import dataloader_to_config
+
+    ds = torch.utils.data.TensorDataset(torch.zeros(4, 2))
+    assert dataloader_to_config(torch.utils.data.DataLoader(ds, batch_size=None)).collate_fn is None
+
+
+def test_callable_object_collate_is_recorded_as_instance_and_advice_builds_one() -> None:
+    from leakpro.signals.token_evidence import CausalLMCollate
+    from leakpro.utils.conversion import dataloader_to_config
+
+    ds = torch.utils.data.TensorDataset(torch.zeros(4, 2))
+    config = dataloader_to_config(torch.utils.data.DataLoader(ds, batch_size=2, collate_fn=CausalLMCollate(0)))
+    assert config.collate_fn == "leakpro.signals.token_evidence:CausalLMCollate()"
+
+    class Handler:  # this module imports CausalLMCollate, but an instance is never looked up by name
+        pass
+
+    with pytest.raises(ValueError, match=r"collate_fn = CausalLMCollate\(<the arguments") as info:
+        _bare_mia_handler()._resolve_collate_fn(config.collate_fn, (Handler,))
+    assert "staticmethod" not in str(info.value)
+
+    class InstanceHandler:
+        collate_fn = CausalLMCollate(pad_token_id=0)
+
+    fn = _bare_mia_handler()._resolve_collate_fn(config.collate_fn, (InstanceHandler,))
+    assert fn is InstanceHandler.collate_fn
+
+
+def test_llm_example_handler_collate_uses_population_pad_token() -> None:
+    """The example LLMDataHandler supplies the collate its metadata only names (no warning on the LLM path)."""
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[2] / "examples" / "mia" / "llm_mia" / "llm_data_handler.py"
+    spec = importlib.util.spec_from_file_location("llm_data_handler_under_test", root)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    handler = _bare_mia_handler()
+    handler.population = module.LLMDataHandler.UserDataset(
+        module.LLMDataHandler.as_object_array([[1, 2, 3], [4, 5]]), np.zeros(2), pad_token_id=9)
+    fn = handler._resolve_collate_fn("leakpro.signals.token_evidence:CausalLMCollate()", (module.LLMDataHandler,))
+    ids, mask = fn([handler.population[0], handler.population[1]])
+    assert ids.tolist() == [[1, 2, 3], [4, 5, 9]] and mask.tolist() == [[1, 1, 1], [1, 1, 0]]
+
+
+def test_user_dataset_errors_are_not_reported_as_param_mismatch(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from leakpro.input_handler.mia_handler import MIAHandler
+
+    class Broken(torch.utils.data.Dataset):
+        def __init__(self, data, targets, **kwargs) -> None:  # noqa: ANN001, ANN003, ARG002
+            targets.size(2)  # a bug in the user's own code: ndarray.size is not callable
+
+    class Strict(torch.utils.data.Dataset):
+        def __init__(self, data, targets) -> None:  # noqa: ANN001, ARG002
+            pass
+
+    path = tmp_path / "pop.npz"
+    save_population(path, np.ones((2, 2)), np.zeros(2), scale=2.0)
+    handler = MIAHandler.__new__(MIAHandler)
+    handler.configs = SimpleNamespace(target=SimpleNamespace(data_path=str(path)))
+    handler.UserDataset = Broken
+    with pytest.raises(TypeError, match="not callable") as info:
+        handler._load_population()
+    assert "do not match its constructor" not in str(info.value)
+    handler.UserDataset = Strict
+    with pytest.raises(TypeError, match=r"stored params \['scale'\] do not match its constructor"):
+        handler._load_population()
 
 
 # ---------------------------------------------------------------------------------------------------

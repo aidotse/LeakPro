@@ -23,6 +23,7 @@ holds arrays, numbers, strings, lists and dicts: a tokenizer object would be ref
 import numpy as np
 
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
+from leakpro.signals.token_evidence import CausalLMCollate
 
 
 class LLMDataHandler(AbstractInputHandler, role="data"):
@@ -44,6 +45,14 @@ class LLMDataHandler(AbstractInputHandler, role="data"):
 
         def __len__(self) -> int:
             return len(self.targets)
+
+    def collate_fn(self, batch: list):  # noqa: ANN201
+        """Pad batches the way prepare_target.py trained the target (``CausalLMCollate``).
+
+        The metadata records the collator only by name, so LeakPro takes it from here when it rebuilds a
+        DataLoader. LeakPro binds this method to its own handler, whose population holds ``pad_token_id``.
+        """
+        return CausalLMCollate(pad_token_id=self.population.pad_token_id)(batch)
 
     @staticmethod
     def as_object_array(sequences: list) -> np.ndarray:

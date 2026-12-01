@@ -165,6 +165,19 @@ class TestConvertUpload:
             assert meta.data_type == "tabular"
             assert load_dataset(path).feature_names == ["a", "b"]
 
+    def test_tensor_population_dtype_is_reported_like_numpy(self: Self) -> None:
+        """A LeakPro .npz saved from tensors reports "float32", not "torch.float32"."""
+        import torch
+
+        from leakpro.utils.safe_io import save_population
+        from leakpro.webapp.backend.dataio import convert_upload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pop.npz"
+            save_population(src, torch.ones(4, 2), torch.tensor([0, 1, 0, 1]))
+            _, meta = convert_upload(src, Path(tmp))
+            assert meta.dtype == "float32"
+
     def test_population_params_are_only_the_users_own(self: Self) -> None:
         """The converted population carries no webapp-internal params.
 

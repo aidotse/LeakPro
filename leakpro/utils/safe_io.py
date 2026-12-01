@@ -34,7 +34,9 @@ Population ``.npz`` layout
      "params": {"pad_token_id": 50256}}
 
 ``data`` and ``targets`` hold the arrays. Array-valued dataset parameters are stored as
-``param:<name>`` entries; scalars, strings, lists and dicts go into ``params``. Ragged data (an
+``param:<name>`` entries; scalars, strings, lists and dicts go into ``params``. An array or tensor
+inside a list or dict param is stored as ``param_item:<n>`` and referenced from ``params`` as
+``{"__leakpro_array__": "param_item:<n>"}``, so it loads back as an array, not a nested list. Ragged data (an
 object array or list of 1-D arrays/tensors/strings, e.g. variable-length token ids) is stored flat as
 ``<name>`` plus ``<name>__offsets`` (int64, length N+1) and comes back as an object-dtype NumPy array,
 so ``population.data[indices]`` still works.
@@ -53,6 +55,7 @@ import importlib
 import json
 import os
 import re
+import types
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,6 +81,10 @@ DATA_KEYS = ("data", "x", "X", "features", "samples")
 TARGET_KEYS = ("targets", "y", "Y", "labels", "label")
 
 _PARAM_PREFIX = "param:"
+# Arrays nested inside a list/dict param are stored as "param_item:<n>" and referenced from the JSON
+# params as {"__leakpro_array__": "param_item:<n>"}.
+_NESTED_PREFIX = "param_item:"
+_ARRAY_REF = "__leakpro_array__"
 _OFFSETS_SUFFIX = "__offsets"
 # dtype kinds np.save writes without pickle: bool, ints, floats, complex, unicode, bytes, datetimes.
 _PLAIN_DTYPE_KINDS = set("biufcUSMm")
@@ -168,23 +175,44 @@ def to_jsonable(value: Any, where: str = "value") -> Any:  # noqa: ANN401
 # ---------------------------------------------------------------------------------------------------
 #: Key marking a tagged value in JSON metadata, e.g. {"__leakpro_type__": "tensor", ...}.
 PARAM_TYPE_TAG = "__leakpro_type__"
-# Classes and functions stored by reference must live in torch.nn (nn.ReLU, nn.functional.relu, ...).
-# Nothing outside it is ever imported when metadata is loaded.
+# Classes and functions stored by reference must live in torch.nn (nn.ReLU, nn.functional.relu, ...), or
+# be one of the allow-listed elementwise torch functions below. Nothing else is ever imported when
+# metadata is loaded.
 _TORCH_OBJECT_MODULE = re.compile(r"^torch\.nn(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _QUALNAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$")
+_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+# torch.nn.functional re-exports C builtins (F.gelu, F.softplus, ...) whose __module__ is torch._C._nn.
+# They are stored under their public torch.nn.functional name.
+_FUNCTIONAL_MODULE = "torch.nn.functional"
+#: Top-level torch functions accepted as metadata params (activations and elementwise math only).
+TORCH_FUNCTION_ALLOWLIST = frozenset({
+    "abs", "celu", "cos", "erf", "exp", "expm1", "log", "log1p", "log_softmax", "neg", "relu", "selu",
+    "sigmoid", "sign", "sin", "softmax", "sqrt", "square", "tanh",
+})
 
 PARAM_TYPES_HELP = (
     "Metadata params may hold numbers, strings, booleans, None, lists, dicts with string keys, NumPy "
-    "scalars/arrays (stored as lists), tensors, torch.dtype, torch.device and classes or functions from "
-    "torch.nn (e.g. nn.ReLU, nn.functional.relu). For anything else store a plain value (e.g. the name "
-    "'relu') and build the object in your model's __init__."
+    "scalars/arrays (stored as lists), tensors, torch.dtype, torch.device, classes and functions from "
+    "torch.nn (e.g. nn.ReLU, nn.GELU, F.relu, F.gelu) and elementwise torch functions such as torch.tanh "
+    "and torch.sigmoid. For anything else store a plain value (e.g. the name 'relu') and build the object "
+    "in your model's __init__."
 )
 
 
 def _resolve_torch_object(path: str, where: str) -> Any:  # noqa: ANN401
-    """Return the ``torch.nn`` class or function named by ``'module:qualname'``, importing only torch.nn modules."""
+    """Return the torch class or function named by ``'module:qualname'``, importing only torch.nn modules.
+
+    Accepted: a class or function defined in a ``torch.nn`` module under that name; a C builtin that
+    ``torch.nn.functional`` exports under that name (``torch.nn.functional:gelu``); a top-level torch
+    function in :data:`TORCH_FUNCTION_ALLOWLIST` (``torch:tanh``). Anything else is refused, including
+    Python functions re-exported from elsewhere (``torch.nn.functional:torch.load``).
+    """
     module_name, _, qualname = path.partition(":")
-    if not _TORCH_OBJECT_MODULE.match(module_name) or not _QUALNAME.match(qualname):
+    top_level = module_name == "torch"
+    if top_level:
+        if qualname not in TORCH_FUNCTION_ALLOWLIST:
+            raise ValueError(f"{where}: '{path}' is not a torch.nn class or function or an allow-listed torch function")
+    elif not _TORCH_OBJECT_MODULE.match(module_name) or not _QUALNAME.match(qualname):
         raise ValueError(f"{where}: '{path}' is not a torch.nn class or function")
     try:
         obj = importlib.import_module(module_name)
@@ -192,25 +220,37 @@ def _resolve_torch_object(path: str, where: str) -> Any:  # noqa: ANN401
             obj = getattr(obj, part)
     except (ImportError, AttributeError) as e:
         raise ValueError(f"{where}: cannot find '{path}' in this torch version") from e
-    # Re-exported names (e.g. a module attribute pointing outside torch.nn) are refused.
-    if getattr(obj, "__module__", None) != module_name or getattr(obj, "__qualname__", None) != qualname:
+    defined_here = getattr(obj, "__module__", None) == module_name and getattr(obj, "__qualname__", None) == qualname
+    exported_builtin = (isinstance(obj, types.BuiltinFunctionType) and _NAME.match(qualname) is not None
+                        and module_name in (_FUNCTIONAL_MODULE, "torch"))
+    if top_level:
+        if not callable(obj) or isinstance(obj, type):
+            raise ValueError(f"{where}: '{path}' is not a torch function")
+    elif not (defined_here or exported_builtin):
+        # Other re-exported names (e.g. a module attribute pointing outside torch.nn) are refused.
         raise ValueError(f"{where}: '{path}' is not a torch.nn class or function")
     return obj
 
 
 def _torch_object_path(value: Any) -> Optional[str]:  # noqa: ANN401
-    """Return ``'module:qualname'`` if ``value`` is a class or function defined in torch.nn, else None."""
+    """Return a ``'module:qualname'`` reference that :func:`_resolve_torch_object` maps back to ``value``, else None."""
     if not (isinstance(value, type) or callable(value)) or isinstance(value, torch.nn.Module):
         return None
     module_name = getattr(value, "__module__", None)
     qualname = getattr(value, "__qualname__", None)
-    if not isinstance(module_name, str) or not isinstance(qualname, str):
-        return None
-    path = f"{module_name}:{qualname}"
-    try:
-        return path if _resolve_torch_object(path, "") is value else None
-    except ValueError:
-        return None
+    name = getattr(value, "__name__", None)
+    candidates = []
+    if isinstance(module_name, str) and isinstance(qualname, str):
+        candidates.append(f"{module_name}:{qualname}")
+    if isinstance(name, str):  # builtins re-exported by torch.nn.functional, allow-listed torch functions
+        candidates += [f"{_FUNCTIONAL_MODULE}:{name}", f"torch:{name}"]
+    for path in candidates:
+        try:
+            if _resolve_torch_object(path, "") is value:
+                return path
+        except ValueError:
+            continue
+    return None
 
 
 def _decode_tagged_param(value: Mapping[str, Any], where: str) -> Any:  # noqa: ANN401
@@ -353,7 +393,8 @@ def save_state_dict(state_dict: Mapping[str, Any], path: PathLike) -> None:
         if isinstance(value, Mapping):
             return {k: _cpu(v) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
-            return type(value)(_cpu(v) for v in value)
+            items = [_cpu(v) for v in value]
+            return type(value)(*items) if hasattr(value, "_fields") else type(value)(items)  # namedtuples
         return value
 
     torch.save(_cpu(state_dict), path)
@@ -369,14 +410,18 @@ def load_state_dict(path: PathLike, map_location: Any = "cpu") -> Any:  # noqa: 
     reject_legacy_pickle(path, expected="a .pt file holding a state dict")
     try:
         return torch.load(path, map_location=map_location, weights_only=True)
-    except FileNotFoundError:
-        raise
+    except OSError:
+        raise  # missing, unreadable, a directory, ...: not a format problem
     except Exception as e:
+        # weights_only refusals surface as pickle.UnpicklingError ("Weights only load failed ...").
+        if type(e).__name__ == "UnpicklingError" or "weights only" in str(e).lower():
+            raise ValueError(
+                f"Could not load '{path}' with torch.load(weights_only=True). LeakPro only loads tensors and "
+                f"state dicts; if the file holds a whole model, re-save model.state_dict(). See {MIGRATION_DOC}. "
+                f"Original error: {e}"
+            ) from e
         raise ValueError(
-            f"Could not load '{path}' with torch.load(weights_only=True). LeakPro only loads tensors and "
-            f"state dicts; if the file holds a whole model, re-save model.state_dict(). See {MIGRATION_DOC}. "
-            f"Original error: {e}"
-        ) from e
+            f"Could not read '{path}' as a torch.save file (is it truncated or in another format?): {e}") from e
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -546,9 +591,45 @@ def _decode_array(name: str, meta: dict, npz: Any) -> Any:  # noqa: ANN401
     return arr
 
 
-def _split_params(params: Mapping[str, Any]) -> tuple[dict, dict]:
-    """Split dataset params into JSON-able values and array-valued ones."""
-    json_params, array_params = {}, {}
+def _extract_nested_arrays(value: Any, where: str, nested: dict[str, Any]) -> Any:  # noqa: ANN401
+    """Return ``value`` as JSON, moving arrays/tensors inside lists and dicts into ``nested`` as references."""
+    if isinstance(value, (np.ndarray, torch.Tensor)):
+        name = f"{_NESTED_PREFIX}{len(nested)}"
+        nested[name] = value
+        return {_ARRAY_REF: name}
+    if isinstance(value, (list, tuple)):
+        return [_extract_nested_arrays(v, f"{where}[{i}]", nested) for i, v in enumerate(value)]
+    if isinstance(value, Mapping):
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{where}: dict key {k!r} is not a string, so it cannot be stored as JSON")
+            out[k] = _extract_nested_arrays(v, f"{where}[{k!r}]", nested)
+        return out
+    return to_jsonable(value, where)
+
+
+def _restore_nested_arrays(value: Any, arrays: Mapping[str, Any], path: PathLike) -> Any:  # noqa: ANN401
+    """Inverse of :func:`_extract_nested_arrays`: replace array references with the decoded arrays."""
+    if isinstance(value, list):
+        return [_restore_nested_arrays(v, arrays, path) for v in value]
+    if isinstance(value, dict):
+        if set(value) == {_ARRAY_REF}:
+            name = value[_ARRAY_REF]
+            if name not in arrays:
+                raise ValueError(f"'{path}': params reference a missing array {name!r}")
+            return arrays[name]
+        return {k: _restore_nested_arrays(v, arrays, path) for k, v in value.items()}
+    return value
+
+
+def _split_params(params: Mapping[str, Any]) -> tuple[dict, dict, dict]:
+    """Split dataset params into JSON values, top-level arrays and arrays nested in lists/dicts.
+
+    Arrays and tensors inside a list or dict (``stats=[mean, std]``) are stored as arrays too and put
+    back in place on load, so they do not come back as nested Python lists.
+    """
+    json_params, array_params, nested_arrays = {}, {}, {}
     for key, value in params.items():
         if not isinstance(key, str):
             raise UnsupportedPopulationError(f"param {key!r}: names must be strings")
@@ -556,14 +637,14 @@ def _split_params(params: Mapping[str, Any]) -> tuple[dict, dict]:
             array_params[key] = value
             continue
         try:
-            json_params[key] = to_jsonable(value, f"param '{key}'")
+            json_params[key] = _extract_nested_arrays(value, f"param '{key}'", nested_arrays)
         except ValueError as e:
             raise UnsupportedPopulationError(
                 f"{e}. Population params must be arrays, tensors, numbers, strings, lists or dicts. For "
                 "objects such as a fitted scaler, store their arrays (e.g. scaler_mean=scaler.mean_) and "
                 "rebuild the object in your dataset class."
             ) from e
-    return json_params, array_params
+    return json_params, array_params, nested_arrays
 
 
 def save_population(path: PathLike, data: Any, targets: Any, **params: Any) -> None:  # noqa: ANN401
@@ -587,7 +668,7 @@ def save_population(path: PathLike, data: Any, targets: Any, **params: Any) -> N
     reject_legacy_pickle(path, expected="a .npz path")
     if len(data) != len(targets):
         raise UnsupportedPopulationError(f"data has {len(data)} samples but targets has {len(targets)}")
-    json_params, array_params = _split_params(params)
+    json_params, array_params, nested_arrays = _split_params(params)
     arrays: dict[str, np.ndarray] = {}
     header_arrays = {
         "data": _encode_array("data", data, arrays),
@@ -595,6 +676,8 @@ def save_population(path: PathLike, data: Any, targets: Any, **params: Any) -> N
     }
     for key, value in array_params.items():
         name = _PARAM_PREFIX + key
+        header_arrays[name] = _encode_array(name, value, arrays)
+    for name, value in nested_arrays.items():
         header_arrays[name] = _encode_array(name, value, arrays)
     header = {"format_version": POPULATION_FORMAT_VERSION, "arrays": header_arrays, "params": json_params}
     arrays[POPULATION_HEADER_KEY] = np.array(json.dumps(header))
@@ -630,7 +713,8 @@ def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN
         raise ValueError(f"'{path}': data and targets must be arrays, not scalars")
     if len(data) != len(targets):
         raise ValueError(f"'{path}': data has {len(data)} rows but targets has {len(targets)}")
-    params = dict(header.get("params", {}))
+    nested = {name: _decode_array(name, meta, npz) for name, meta in arrays.items() if name.startswith(_NESTED_PREFIX)}
+    params = _restore_nested_arrays(dict(header.get("params", {})), nested, path)
     for name, meta in arrays.items():
         if name.startswith(_PARAM_PREFIX):
             params[name[len(_PARAM_PREFIX):]] = _decode_array(name, meta, npz)

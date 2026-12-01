@@ -231,6 +231,6 @@ def convert_upload(src: Path, out_dir: Path) -> Optional[tuple[Path, DataMeta]]:
         shape=item_shape,
         n_samples=int(data.shape[0]),
         n_classes=int(len(np.unique(np.asarray(targets)))),
-        dtype=str(data.dtype),
+        dtype=str(np.asarray(data).dtype),  # "float32" whether data was loaded as an array or a tensor
     )
     return dest, meta

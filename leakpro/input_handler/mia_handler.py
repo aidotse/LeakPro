@@ -77,15 +77,23 @@ class MIAHandler:
             population = load_population(data_path)
         except FileNotFoundError as e:
             raise FileNotFoundError(f"Could not find the population dataset at {data_path}") from e
+        # Check the stored params against the constructor first, so that a TypeError raised inside the
+        # user's own UserDataset.__init__ is not misreported as a params mismatch.
         try:
-            self.population = self.UserDataset(population.data, population.targets, **population.params)
-        except TypeError as e:
-            raise TypeError(
-                f"Could not rebuild the population from '{data_path}' with {self.UserDataset.__qualname__}: the "
-                f"stored params {sorted(population.params)} do not match its constructor. Re-save the population "
-                f"with save_population(path, data, targets, **params) using the params your UserDataset takes. "
-                f"Original error: {e}"
-            ) from e
+            signature = inspect.signature(self.UserDataset)
+        except (TypeError, ValueError):  # no introspectable signature: let the constructor decide
+            signature = None
+        if signature is not None:
+            try:
+                signature.bind(population.data, population.targets, **population.params)
+            except TypeError as e:
+                raise TypeError(
+                    f"Could not rebuild the population from '{data_path}' with {self.UserDataset.__qualname__}: "
+                    f"the stored params {sorted(population.params)} do not match its constructor. Re-save the "
+                    f"population with save_population(path, data, targets, **params) using the params your "
+                    f"UserDataset takes. Original error: {e}"
+                ) from e
+        self.population = self.UserDataset(population.data, population.targets, **population.params)
         self.population_size = len(self.population)
         if not self._is_indexable(self.population):
             raise ValueError("Population dataset is not indexable.")
@@ -203,10 +211,11 @@ class MIAHandler:
         """Find the collate function for DataLoaders rebuilt from the metadata.
 
         1. A ``collate_fn`` defined on the input handler (or model handler) always wins.
-        2. Otherwise, if the target was trained with a custom collate (``reference`` is its
+        2. Otherwise, if the target was trained with a custom collate function (``reference`` is its
            ``'module:qualname'``), the function is looked up by qualname in the user's own, already
            imported modules: the handlers', the UserDataset's and the target model's. Metadata never
-           causes an import, so a metadata file cannot point LeakPro at arbitrary code.
+           causes an import, so a metadata file cannot point LeakPro at arbitrary code. A callable
+           object (``'module:Class()'``) was built with arguments and is never looked up by name.
         3. If it cannot be found, raise: falling back to ``default_collate`` would fail later, or
            silently batch the data differently from training.
         """
@@ -222,7 +231,9 @@ class MIAHandler:
         owners = [h if isinstance(h, type) else type(h) for h in handlers if h is not None] + [self.UserDataset]
         modules = [sys.modules.get(getattr(o, "__module__", ""), None) for o in owners]
         modules.append(getattr(self, "target_module", None))
-        if "<" not in qualname:  # lambdas and nested functions cannot be found by name
+        is_instance = qualname.endswith("()")
+        # Lambdas and nested functions cannot be found by name, and neither can a configured callable object.
+        if "<" not in qualname and not is_instance:
             for module in dict.fromkeys(m for m in modules if m is not None):
                 obj, parent = module, None
                 for part in qualname.split("."):
@@ -245,12 +256,23 @@ class MIAHandler:
                     logger.info(f"Using collate_fn '{qualname}' from {module.__name__} (recorded as '{reference}').")
                     return obj
 
-        name = qualname if "<" not in qualname else "my_collate"
-        raise ValueError(
-            f"The target model was trained with a custom DataLoader collate_fn ('{reference}'), but LeakPro "
-            f"cannot find it. Give your input handler a collate_fn, e.g. `collate_fn = staticmethod({name})`, or "
-            "define the function under that name in your handler, dataset or model module. LeakPro does not "
-            "import code named in metadata files.")
+        raise ValueError(self._collate_not_found_message(reference))
+
+    @staticmethod
+    def _collate_not_found_message(reference: str) -> str:
+        """Explain how to supply a collate that could not be resolved, matching how it was recorded."""
+        qualname = reference.rpartition(":")[2]
+        if qualname.endswith("()"):  # a configured callable object: building the class again from a batch breaks
+            cls_name = qualname[:-2]
+            advice = (f"it was a configured {cls_name} object, so give your input handler one built the same way, "
+                      f"e.g. `collate_fn = {cls_name}(<the arguments used in training>)`, or a method "
+                      "`def collate_fn(self, batch)` (self is LeakPro's handler, so self.population is available)")
+        else:
+            name = qualname if "<" not in qualname else "my_collate"
+            advice = (f"give your input handler a collate_fn, e.g. `collate_fn = staticmethod({name})`, or define "
+                      "the function under that name in your handler, dataset or model module")
+        return (f"The target model was trained with a custom DataLoader collate_fn ('{reference}'), but LeakPro "
+                f"cannot find it: {advice}. LeakPro does not import code named in metadata files.")
 
     #------------------------------------------------
     # Methods related to population dataset

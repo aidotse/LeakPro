@@ -10,7 +10,7 @@ import numpy as np
 import optuna
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 from torch.nn import Module
-from torch.utils.data._utils.collate import default_collate
+from torch.utils.data._utils.collate import default_collate, default_convert
 
 from leakpro.risk.schemas import UseCaseProfile
 from leakpro.utils.logger import logger
@@ -48,13 +48,20 @@ RUNTIME_ONLY_DATALOADER_ARGS = ("collate_fn", "worker_init_fn", "generator", "mu
 
 
 def callable_reference(fn: Any) -> Optional[str]:  # noqa: ANN401
-    """Return ``'module:qualname'`` for a custom collate function, or None for PyTorch's default."""
-    if fn is None or fn is default_collate:
+    """Return a reference for a custom collate, or None for one of PyTorch's own.
+
+    A function is recorded as ``'module:qualname'``. A callable object (e.g. ``CausalLMCollate(pad_token_id=0)``)
+    is recorded as ``'module:Class()'``: it was built with arguments, so it cannot be looked up by name at
+    audit time and must come from the input handler.
+    """
+    if fn is None or fn in (default_collate, default_convert):  # default_convert: DataLoader(batch_size=None)
         return None
     if isinstance(fn, str):
         return fn
-    target = fn if hasattr(fn, "__qualname__") else type(fn)  # callable instances: name their class
-    return f"{getattr(target, '__module__', '?')}:{getattr(target, '__qualname__', repr(fn))}"
+    if hasattr(fn, "__qualname__"):
+        return f"{getattr(fn, '__module__', '?')}:{fn.__qualname__}"
+    cls = type(fn)
+    return f"{cls.__module__}:{cls.__qualname__}()"
 
 
 class OptimizerConfig(JsonStoredModel):

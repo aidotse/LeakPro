@@ -64,7 +64,8 @@ save_population(
 Then set `data_path: "data/cifar10.npz"` in `audit.yaml`.
 
 What can go into `params`: arrays, tensors, numbers, strings, lists and dicts with **string** keys.
-Anything else is rejected with an error naming the offending entry. Typical cases:
+Arrays and tensors inside a list or dict (e.g. `stats=[mean, std]`) are stored as arrays and come back
+as arrays in the same place. Anything else is rejected with an error naming the offending entry. Typical cases:
 
 - **A fitted scaler or other sklearn object**: store its arrays and rebuild the object in your dataset
   class.
@@ -122,7 +123,7 @@ hold:
 | NumPy scalars and arrays | plain numbers and lists |
 | tensors | a tagged entry with dtype and shape; loaded back as a tensor (e.g. `CrossEntropyLoss(weight=...)`) |
 | `torch.dtype`, `torch.device` | a tagged entry; loaded back as the same object |
-| classes and functions defined in `torch.nn` (`nn.ReLU`, `nn.functional.relu`) | a tagged `module:qualname` reference |
+| classes and functions from `torch.nn` (`nn.ReLU`, `nn.GELU`, `F.relu`, `F.gelu`, `F.softplus`) and elementwise torch functions (`torch.tanh`, `torch.sigmoid`, `torch.relu`, `torch.exp`, ...) | a tagged `module:name` reference |
 
 Anything else (a module instance, a class from your own code, an arbitrary object) is rejected when the
 metadata is built. Store a plain value instead (e.g. `activation="relu"`) and build the object in your
@@ -139,8 +140,12 @@ model's `__init__`. When metadata is loaded, only `torch.nn` modules are ever im
 If neither exists LeakPro logs a warning at startup and raises as soon as it needs to rebuild the
 training DataLoader (e.g. to train shadow models), instead of falling back to PyTorch's default collate.
 Attacks that build their own loaders, such as the LLM attacks, are not affected.
-LeakPro never imports a module because a metadata file names it. Callable objects (an instance of a
-collator class) and lambdas cannot be found by name; put them on the handler.
+LeakPro never imports a module because a metadata file names it. Lambdas cannot be found by name, and
+neither can a configured callable object such as `CausalLMCollate(pad_token_id=0)` (recorded as
+`"leakpro.signals.token_evidence:CausalLMCollate()"`). Put those on the handler: either build the object,
+`collate_fn = CausalLMCollate(pad_token_id=0)`, or write a method `def collate_fn(self, batch)`. LeakPro
+binds the method to its own handler, so `self.population` (and the params stored with it) is available.
+The LLM example's `LLMDataHandler.collate_fn` does exactly this.
 
 For new targets, build the metadata with `LeakPro.make_mia_metadata(...)` as before and save it with
 `LeakPro.save_mia_metadata`.
