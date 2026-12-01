@@ -16,6 +16,7 @@ from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE
 from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json
 
+from . import joblog
 from .errors import NoTracebackFormatter, client_error, new_error_id, user_code_traceback
 
 logger = logging.getLogger("leakpro.webapp.worker")
@@ -171,9 +172,14 @@ def run_audit_job(
     leakpro_logger = logging.getLogger("leakpro")
     handler = _QueueHandler(log_q)
     leakpro_logger.addHandler(handler)
+    # print() output of this thread goes to this job's log (see joblog.py).
+    joblog.set_sink(log_q.put)
 
     try:
+        # Queued until now; persisted so a restart turns it into "failed", not "queued".
         job_state["status"] = "running"
+        if save_job:
+            save_job(job_id)
         log_q.put(f"[worker] Starting audit for job {job_id}")
 
         models: list[dict] = job_state.get("models", [])
@@ -385,6 +391,7 @@ def run_audit_job(
         for line in user_code_traceback(e, job_dir, "[worker] FAILED", error_id=eid, log=False).splitlines():
             log_q.put(line)
     finally:
+        joblog.set_sink(None)
         leakpro_logger.removeHandler(handler)
 
 

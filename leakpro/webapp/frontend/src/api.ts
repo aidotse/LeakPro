@@ -75,7 +75,8 @@ async function upload<T>(path: string, file: File, extra?: Record<string, string
 export const api = {
   createJob: () => post<{ job_id: string; status: string; created_at: string }>("/jobs"),
   listJobs: () => get<JobListItem[]>("/jobs"),
-  getStatus: (id: string) => get<{ job_id: string; status: string; error?: string }>(`/jobs/${id}/status`),
+  getStatus: (id: string) =>
+    get<{ job_id: string; status: string; error?: string; queue_position?: number | null }>(`/jobs/${id}/status`),
 
   // Step 1
   uploadData: (id: string, file: File) => upload<DataMeta>(`/jobs/${id}/upload/data`, file),
@@ -117,14 +118,20 @@ export const api = {
       method: "DELETE",
       headers: authHeaders(),
     }).then((r) => handle<unknown>(r)),
-  trainModel: (id: string, params: TrainParams) => post(`/jobs/${id}/train`, params),
+  trainModel: (id: string, params: TrainParams) =>
+    post<QueuedResponse & { model_name: string }>(`/jobs/${id}/train`, params),
+  // Only a training that is still queued can be cancelled (409 once it runs).
+  cancelTraining: (id: string, modelName: string) =>
+    post<{ ok: boolean }>(`/jobs/${id}/models/${encodeURIComponent(modelName)}/cancel`),
 
   // Step 5
   setAttackConfig: (id: string, configs: ModelAttackConfig[]) =>
     post(`/jobs/${id}/attack-config`, configs),
 
   // Step 6
-  startAudit: (id: string) => post(`/jobs/${id}/start`),
+  startAudit: (id: string) => post<QueuedResponse>(`/jobs/${id}/start`),
+  // Only an audit that is still queued can be cancelled (409 once it runs).
+  cancelAudit: (id: string) => post<{ ok: boolean; status: string }>(`/jobs/${id}/cancel`),
 
   // Step 7
   getResults: (id: string) => get<{ job_id: string; results: ModelResult[] }>(`/jobs/${id}/results`),
@@ -143,9 +150,26 @@ export const api = {
   },
 };
 
+/** The server's `detail` text from a failed request (e.g. a 409 or 429), else the raw message. */
+export function errorDetail(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  try {
+    const parsed = JSON.parse(msg);
+    if (parsed && typeof parsed.detail === "string") return parsed.detail;
+  } catch { /* not JSON */ }
+  return msg;
+}
+
 // ---------------------------------------------------------------------------
 // Types (mirrors backend models.py)
 // ---------------------------------------------------------------------------
+
+/** Training and audits wait for a worker; queue_position is 1 for the next one to start. */
+export interface QueuedResponse {
+  ok: boolean;
+  status: string;
+  queue_position?: number | null;
+}
 
 export interface DataMeta {
   data_type: string;

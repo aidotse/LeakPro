@@ -404,7 +404,8 @@ class TestUploadEndpoint:
             except queue.Empty:
                 pytest.fail("training did not finish; log so far:\n" + "\n".join(lines))
             lines.append(line)
-            if line == "__TRAIN_DONE__":
+            if line.startswith("__TRAIN_DONE__"):
+                assert line == "__TRAIN_DONE__m1|ready", "\n".join(lines)
                 break
         failed = [ln for ln in lines if ln.startswith("[train] FAILED")]
         assert not failed, "\n".join(lines)

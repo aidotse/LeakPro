@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import Plot from "react-plotly.js";
 import type Plotly from "plotly.js";
-import { api, CompatResult, MetaValidationResult, TrainParams, logsSocketUrl } from "../../api";
+import { api, CompatResult, MetaValidationResult, TrainParams, errorDetail, logsSocketUrl } from "../../api";
 import ServerOrUpload from "../ServerOrUpload";
 
 export interface ModelEntry {
@@ -9,7 +9,8 @@ export interface ModelEntry {
   source: "uploaded" | "trained";
   compat?: CompatResult;
   trainParams?: TrainParams;
-  status: "ready" | "training" | "error";
+  // "queued": waiting for the training worker (cancellable); "training": the worker started it.
+  status: "ready" | "queued" | "training" | "error";
   testAccuracy?: number;
   dpsgd?: boolean;
   targetEpsilon?: number;
@@ -25,6 +26,17 @@ export default function Step4Models({ jobId, onDone, initialModels }: Props) {
   const [models, setModels] = useState<ModelEntry[]>(initialModels ?? []);
   const [showUpload, setShowUpload] = useState(false);
   const [showTrain, setShowTrain] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
+  // The log stream then reports __TRAIN_DONE__<name>|cancelled, which marks the model as failed.
+  const cancelTraining = async (name: string) => {
+    setCancelError(null);
+    try {
+      await api.cancelTraining(jobId, name);
+    } catch (e) {
+      setCancelError(`${name}: ${errorDetail(e)}`);  // 409: it started in the meantime
+    }
+  };
 
   const addModel = (m: ModelEntry) =>
     setModels((prev) => [...prev.filter((x) => x.name !== m.name), m]);
@@ -86,7 +98,10 @@ export default function Step4Models({ jobId, onDone, initialModels }: Props) {
       {models.length > 0 && (
         <div className="flex flex-col gap-3">
           <h3 className="font-bold text-sm uppercase tracking-wider text-slate-500">Models ready for audit</h3>
-          {models.map((m) => <ModelCard key={m.name} model={m} onRemove={() => { api.removeModel(jobId, m.name); setModels(prev => prev.filter(x => x.name !== m.name)); }} />)}
+          {cancelError && <p className="text-sm text-red-500">{cancelError}</p>}
+          {models.map((m) => <ModelCard key={m.name} model={m}
+            onCancel={m.status === "queued" ? () => cancelTraining(m.name) : undefined}
+            onRemove={() => { api.removeModel(jobId, m.name); setModels(prev => prev.filter(x => x.name !== m.name)); }} />)}
         </div>
       )}
 
@@ -333,6 +348,7 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
   const [training, setTraining] = useState(false);
   const [progress, setProgress] = useState<{ epoch: number; total: number; model: string } | null>(null);
   const [metrics, setMetrics] = useState<TrainMetrics[]>([]);
+  const [trainError, setTrainError] = useState<string | null>(null);
   const logEndRef = React.useRef<HTMLDivElement>(null);
   const wsRef = React.useRef<WebSocket | null>(null);
 
@@ -354,21 +370,41 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
     setTraining(true);
     setLogs([]);
     setProgress(null);
+    setTrainError(null);
 
     // Only train the cards that are currently shown (not already-trained models)
     const toTrain = [...cards];
+    const byName = new Map(toTrain.map((p) => [p.name, p]));
+    const entry = (params: TrainParams, status: ModelEntry["status"]): ModelEntry => ({
+      name: params.name, source: "trained", status,
+      dpsgd: params.dpsgd, targetEpsilon: params.target_epsilon, trainParams: params,
+    });
 
-    // The backend emits one __TRAIN_DONE__ per model (they train concurrently),
-    // so count them and only close the socket once the whole batch is done —
-    // otherwise later models' __METRICS__ (and their plots) are dropped.
+    // The backend trains one model at a time and emits __TRAIN_DONE__<name>|<outcome> for each
+    // (ready, error, or cancelled while queued), so count them and only close the socket once the
+    // whole batch has settled — otherwise later models' __METRICS__ (and their plots) are dropped.
+    let expected = toTrain.length;
     let doneCount = 0;
 
     const ws = new WebSocket(logsSocketUrl(jobId));
     wsRef.current = ws;
 
+    const finish = () => {
+      ws.close();
+      setTraining(false);
+      setProgress(null);
+      // Reset form to a fresh card (prevents re-training already-trained models)
+      setCards([defaultParams(existingCount + toTrain.length)]);
+    };
+
     ws.onmessage = (e) => {
       const msg: string = e.data;
       if (msg.startsWith("__STATUS__")) return;
+      if (msg.startsWith("__TRAIN_START__")) {
+        const params = byName.get(msg.slice("__TRAIN_START__".length));
+        if (params) onAdded(entry(params, "training"));
+        return;
+      }
       if (msg.startsWith("__PROGRESS__")) {
         const rest = msg.slice("__PROGRESS__".length);
         const [modelName, epochStr, totalStr] = rest.split("|");
@@ -382,18 +418,13 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
         } catch { /* ignore */ }
         return;
       }
-      if (msg === "__TRAIN_DONE__") {
+      if (msg.startsWith("__TRAIN_DONE__")) {
+        const [name, outcome] = msg.slice("__TRAIN_DONE__".length).split("|");
+        const params = byName.get(name);
+        if (!params) return;  // not part of this batch
+        onAdded(entry(params, outcome === "ready" ? "ready" : "error"));
         doneCount += 1;
-        if (doneCount < toTrain.length) return;  // wait for the rest of the batch
-        ws.close();
-        setTraining(false);
-        setProgress(null);
-        for (const params of toTrain) {
-          onAdded({ name: params.name, source: "trained", status: "ready",
-            dpsgd: params.dpsgd, targetEpsilon: params.target_epsilon, trainParams: params });
-        }
-        // Reset form to a fresh card (prevents re-training already-trained models)
-        setCards([defaultParams(existingCount + toTrain.length)]);
+        if (doneCount >= expected) finish();
         return;
       }
       setLogs((prev) => [...prev, msg]);
@@ -402,18 +433,19 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
     ws.onclose = () => { setTraining(false); setProgress(null); };
     ws.onerror = () => { ws.close(); };
 
-    try {
-      for (const params of toTrain) {
-        // Mark only this batch as "training" — don't touch already-ready models
-        onAdded({ name: params.name, source: "trained", status: "training",
-          dpsgd: params.dpsgd, targetEpsilon: params.target_epsilon, trainParams: params });
+    for (const params of toTrain) {
+      // Mark only this batch as "queued" — don't touch already-ready models
+      onAdded(entry(params, "queued"));
+      try {
         await api.trainModel(jobId, params);
+      } catch (e) {
+        // 409 (already queued or training) or 429 (too many trainings waiting): not submitted.
+        onAdded(entry(params, "error"));
+        setTrainError(`${params.name}: ${errorDetail(e)}`);
+        expected -= 1;
       }
-    } catch (e) {
-      ws.close();
-      setTraining(false);
-      setProgress(null);
     }
+    if (doneCount >= expected) finish();  // nothing (left) to wait for
   };
 
   const pct = progress ? Math.round((progress.epoch / progress.total) * 100) : 0;
@@ -439,6 +471,8 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
           {training ? "Training…" : "Start Training"}
         </button>
       </div>
+
+      {trainError && <p className="text-sm text-red-500">{trainError}</p>}
 
       {/* Epoch progress bar */}
       {training && progress && (
@@ -717,19 +751,40 @@ function CompatCard({ result }: { result: CompatResult }) {
   );
 }
 
-function ModelCard({ model, onRemove }: { model: ModelEntry; onRemove: () => void }) {
+const STATUS_BADGE: Record<ModelEntry["status"], { icon: string; className: string }> = {
+  ready: { icon: "check_circle", className: "bg-green-500/10 text-green-500" },
+  queued: { icon: "hourglass_top", className: "bg-amber-500/10 text-amber-500" },
+  training: { icon: "sync", className: "bg-primary/10 text-primary" },
+  error: { icon: "error", className: "bg-red-500/10 text-red-500" },
+};
+
+const TRAINED_LABEL: Record<ModelEntry["status"], string> = {
+  ready: "Trained",
+  queued: "Queued — waiting for the training worker",
+  training: "Training…",
+  error: "Training failed or cancelled",
+};
+
+function ModelCard({ model, onRemove, onCancel }: { model: ModelEntry; onRemove: () => void; onCancel?: () => void }) {
+  const badge = STATUS_BADGE[model.status];
   return (
     <div className="flex items-center gap-4 p-4 rounded-xl border border-slate-200 dark:border-surface-border bg-slate-50/50 dark:bg-surface/50">
-      <div className={`size-9 rounded-lg flex items-center justify-center
-        ${model.status === "ready" ? "bg-green-500/10 text-green-500" : model.status === "training" ? "bg-primary/10 text-primary" : "bg-red-500/10 text-red-500"}`}>
-        <span className="material-symbols-outlined text-base">
-          {model.status === "ready" ? "check_circle" : model.status === "training" ? "sync" : "error"}
+      <div className={`size-9 rounded-lg flex items-center justify-center ${badge.className}`}>
+        <span className={`material-symbols-outlined text-base ${model.status === "training" ? "animate-spin" : ""}`}>
+          {badge.icon}
         </span>
       </div>
       <div className="flex-1">
         <p className="font-bold text-sm">{model.name}</p>
-        <p className="text-xs text-slate-500">{model.source === "uploaded" ? "Uploaded" : model.status === "ready" ? "Trained" : "Training…"}{model.dpsgd ? " · DP-SGD (ε=" + model.targetEpsilon + ")" : ""}</p>
+        <p className="text-xs text-slate-500">{model.source === "uploaded" ? "Uploaded" : TRAINED_LABEL[model.status]}{model.dpsgd ? " · DP-SGD (ε=" + model.targetEpsilon + ")" : ""}</p>
       </div>
+      {onCancel && (
+        <button onClick={onCancel}
+          className="flex items-center gap-1 px-3 py-1 rounded-lg border border-slate-300 dark:border-surface-border text-xs font-bold hover:bg-slate-50 dark:hover:bg-surface-2 transition-colors">
+          <span className="material-symbols-outlined text-sm">close</span>
+          Cancel
+        </button>
+      )}
       <button onClick={onRemove} className="text-slate-400 hover:text-red-500 transition-colors">
         <span className="material-symbols-outlined text-base">close</span>
       </button>

@@ -23,6 +23,16 @@ Configuration (all optional, read from the environment at import time):
     datasets keep working).
 ``LEAKPRO_WEBAPP_MAX_UPLOAD_MB``
     Per-file upload cap in megabytes. Default 2048.
+``LEAKPRO_WEBAPP_AUDIT_WORKERS``
+    Audits that may run at the same time (integer >= 1). Default 1. Training
+    always runs one model at a time, in its own worker, so it never blocks
+    audits. **Values above 1 are unsafe** until each job runs in its own
+    process (F-20): concurrent audits share ``sys.path``/``sys.modules`` and
+    GPU memory.
+``LEAKPRO_WEBAPP_MAX_QUEUED``
+    Trainings, and separately audits, that may wait for a worker (integer
+    >= 1). Default 8. Further ``/train`` or ``/start`` calls get 429. A
+    waiting job can be cancelled; a running one cannot (F-20).
 """
 
 from __future__ import annotations
@@ -64,6 +74,29 @@ DATA_ROOTS = [Path(p).expanduser().resolve()
               for p in _csv_env("LEAKPRO_WEBAPP_DATA_ROOTS", (str(_REPO_ROOT),))]
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("LEAKPRO_WEBAPP_MAX_UPLOAD_MB", "2048")) * 1024 * 1024)
+
+
+def _int_env(name: str, default: int, minimum: int) -> int:
+    """Read an integer setting, failing at startup (not at first use) if it is malformed."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}") from None
+    if value < minimum:
+        raise RuntimeError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+#: Audits that may run at the same time. Values above 1 are unsafe until every
+#: job runs in its own process (F-20): concurrent audits share sys.path,
+#: sys.modules and GPU memory.
+AUDIT_WORKERS = _int_env("LEAKPRO_WEBAPP_AUDIT_WORKERS", 1, minimum=1)
+
+#: Trainings / audits that may wait for a worker; more submissions get 429.
+MAX_QUEUED = _int_env("LEAKPRO_WEBAPP_MAX_QUEUED", 8, minimum=1)
 
 #: The only paths served without authentication: the static SPA shell and its
 #: build assets. Everything else requires the bearer token, so a route added
@@ -228,6 +261,7 @@ def startup_banner(host: str | None = None) -> str:
         f"  origins   : {', '.join(ALLOWED_ORIGINS)}",
         f"  data roots: {', '.join(str(p) for p in DATA_ROOTS)}",
         f"  max upload: {MAX_UPLOAD_BYTES // (1024 * 1024)} MB",
+        f"  workers   : 1 training, {AUDIT_WORKERS} audit; up to {MAX_QUEUED} waiting each",
     ]
     if host:
         lines.append(f"  bind host : {host}")

@@ -1,0 +1,62 @@
+# LeakPro webapp
+
+A browser UI for running LeakPro membership-inference audits: upload or point at a dataset, upload
+or train target models, pick attacks, run the audit and compare the results.
+
+It is **tooling for one trusted operator**, not a multi-user service. Read
+[SECURITY.md](SECURITY.md) before running it anywhere but your own machine.
+
+## Running it
+
+### Local (development)
+
+```bash
+pip install -e ".[webapp]"
+
+# Backend on loopback. Pin a token, or one is generated and printed at startup.
+export LEAKPRO_WEBAPP_TOKEN="$(python -c 'import secrets;print(secrets.token_urlsafe(32))')"
+uvicorn leakpro.webapp.backend.main:app --host 127.0.0.1 --port 8000
+
+# Frontend dev server (proxies /jobs to the backend)
+cd leakpro/webapp/frontend && npm ci && npm run dev    # http://localhost:5173
+```
+
+The UI asks for the token once and keeps it in the browser's `localStorage`.
+
+### Docker Compose
+
+```bash
+cd leakpro/webapp
+LEAKPRO_WEBAPP_TOKEN=... docker compose up --build    # UI on http://127.0.0.1:5173
+```
+
+Both services are published on `127.0.0.1` only.
+
+## Configuration
+
+All settings are environment variables read when the backend starts.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LEAKPRO_WEBAPP_TOKEN` | generated, printed at startup | Bearer token for every API request. |
+| `LEAKPRO_WEBAPP_ORIGINS` | `localhost`/`127.0.0.1` on ports 5173 and 8000 | Comma-separated CORS and WebSocket origin allowlist. |
+| `LEAKPRO_WEBAPP_DATA_ROOTS` | the repository root | Comma-separated directories the server-side `*-path` endpoints may read from. |
+| `LEAKPRO_WEBAPP_JOBS_DIR` | `<repo>/webapp_jobs` | Where jobs (uploads, models, results) are stored. |
+| `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap. |
+| `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are unsafe** for now: concurrent audits share one Python process (`sys.path`, `sys.modules`, GPU memory). |
+| `LEAKPRO_WEBAPP_MAX_QUEUED` | `8` | Trainings, and separately audits, that may wait for a worker. Further `/train` or `/start` calls get `429`. |
+
+## Jobs, queues and cancelling
+
+Training and audits have separate workers. One model trains at a time; up to
+`LEAKPRO_WEBAPP_AUDIT_WORKERS` audits run at once. Work that is waiting for a worker is shown as
+**queued**, with its position, and can be cancelled from the UI (or
+`POST /jobs/{id}/cancel` for an audit, `POST /jobs/{id}/models/{name}/cancel` for a training).
+A cancelled audit goes back to `pending`; a cancelled training is marked as failed.
+
+A job or training that has **started cannot be stopped** (the API answers `409`): it runs in a
+thread of the backend process, and Python cannot kill a thread. Restart the backend to stop it;
+on restart, running jobs are marked failed and queued audits go back to `pending`.
+
+What each job prints goes to that job's own log stream (and, for training, to the model's
+`train.log`), even while another job runs.

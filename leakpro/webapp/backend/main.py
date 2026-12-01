@@ -11,7 +11,7 @@ import shutil
 import threading
 import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -271,8 +271,11 @@ from leakpro.utils.safe_io import load_json, save_json
 
 from .checker import run_check
 from .dataio import convert_upload, load_dataset
+from . import joblog
 from .security import (
     ALLOWED_ORIGINS,
+    AUDIT_WORKERS,
+    MAX_QUEUED,
     bearer_from_header,
     client_error,
     confine,
@@ -319,12 +322,20 @@ JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 _jobs: dict[str, dict[str, Any]] = {}
 # Per-job log queues
 _log_queues: dict[str, queue.Queue] = {}
-_executor = ThreadPoolExecutor(max_workers=4)
-# Training mutates process-global state (sys.stdout capture + log_q.put wrapping),
-# so only one model trains at a time across the whole server. Without this,
-# concurrent _train() threads clobber each other's stdout and cross-write into
-# each other's train.log, and can leave log_q.put pointing at a closed file.
-_train_lock = threading.Lock()
+
+# Training and audits get separate pools, so queued trainings can never hold the
+# workers an audit needs. One model trains at a time; LEAKPRO_WEBAPP_AUDIT_WORKERS
+# audits may run at once (default 1).
+_train_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leakpro-train")
+_audit_executor = ThreadPoolExecutor(max_workers=AUDIT_WORKERS, thread_name_prefix="leakpro-audit")
+_EXECUTORS = {"train": _train_executor, "audit": _audit_executor}
+# Futures of submitted work that has not finished: audits keyed by job_id, trainings by
+# "job_id/model_name". A future that has not started can be cancelled.
+_futures: dict[str, Future] = {}
+# Keys waiting for a worker, per pool, in submission order. Guarded by _queue_lock: a
+# worker removes its own key when it starts.
+_waiting: dict[str, list[str]] = {"train": [], "audit": []}
+_queue_lock = threading.Lock()
 
 
 def _job_dir(job_id: str) -> Path:
@@ -335,6 +346,67 @@ def _get_job(job_id: str) -> dict:
     if job_id not in _jobs:
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     return _jobs[job_id]
+
+
+def _job_status(job: dict) -> JobStatus:
+    """The job's status as an enum (the worker thread stores plain strings)."""
+    try:
+        return JobStatus(job.get("status", JobStatus.pending))
+    except ValueError:
+        return JobStatus.pending
+
+
+def _submit(kind: str, key: str, fn: Any) -> int:
+    """Queue ``fn`` on the ``kind`` pool under ``key``; return its 1-based queue position.
+
+    Raises 429 when LEAKPRO_WEBAPP_MAX_QUEUED tasks of that kind are already waiting.
+    """
+    with _queue_lock:
+        waiting = _waiting[kind]
+        if len(waiting) >= MAX_QUEUED:
+            raise HTTPException(
+                status_code=429,
+                detail=f"{MAX_QUEUED} {'trainings' if kind == 'train' else 'audits'} are already waiting; "
+                       "try again when one has started.")
+        waiting.append(key)
+        position = len(waiting)
+
+    def _run() -> None:
+        with _queue_lock:
+            if key in _waiting[kind]:
+                _waiting[kind].remove(key)
+        fn()
+
+    def _forget(done: Future) -> None:
+        with _queue_lock:
+            if _futures.get(key) is done:
+                del _futures[key]
+
+    future = _EXECUTORS[kind].submit(_run)
+    with _queue_lock:
+        _futures[key] = future
+    future.add_done_callback(_forget)
+    return position
+
+
+def _queue_position(kind: str, key: str) -> int | None:
+    """1-based position of ``key`` among the tasks waiting for a ``kind`` worker, or None."""
+    with _queue_lock:
+        waiting = _waiting[kind]
+        return waiting.index(key) + 1 if key in waiting else None
+
+
+def _cancel_waiting(kind: str, key: str) -> bool | None:
+    """Cancel a task that has not started: True if cancelled, False if it is running, None if unknown."""
+    future = _futures.get(key)
+    if future is None:
+        return None
+    if not future.cancel():
+        return False
+    with _queue_lock:
+        if key in _waiting[kind]:
+            _waiting[kind].remove(key)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +464,14 @@ def _load_jobs() -> None:
             if state.get("status") == JobStatus.running:
                 state["status"] = JobStatus.failed
                 state["error"] = "Backend restarted during job"
+            # A queued audit never started, so nothing ran: it can simply be started again.
+            elif state.get("status") == JobStatus.queued:
+                state["status"] = JobStatus.pending
+            # Trainings that were queued or in progress will never finish now.
+            for model in state.get("models", []):
+                if isinstance(model, dict) and model.get("status") in ("queued", "training"):
+                    model["status"] = "error"
+                    model["error"] = "Backend restarted before training finished"
             _jobs[job_id] = state
             _log_queues[job_id] = queue.Queue()
         except Exception:
@@ -401,8 +481,13 @@ def _load_jobs() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _load_jobs()
+    # Route print() output of training/audit threads to their own job's log (see joblog.py).
+    joblog.install()
     _logger.info("\n%s", startup_banner())
-    yield
+    try:
+        yield
+    finally:
+        joblog.uninstall()
 
 
 app = FastAPI(title="LeakPro Webapp API", version="0.1.0", lifespan=lifespan)
@@ -502,7 +587,8 @@ async def create_job() -> JobSummary:
 @app.get("/jobs/{job_id}/status")
 async def get_status(job_id: str) -> dict:
     job = _get_job(job_id)
-    return {"job_id": job_id, "status": job["status"], "error": job.get("error")}
+    return {"job_id": job_id, "status": job["status"], "error": job.get("error"),
+            "queue_position": _queue_position("audit", job_id)}
 
 
 # ---------------------------------------------------------------------------
@@ -828,29 +914,37 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
     job = _get_job(job_id)
     # params.name becomes a directory created with parents=True further down.
     params.name = safe_name(params.name, "name")
-    log_q = _log_queues[job_id]
+    key = f"{job_id}/{params.name}"
+    running = _futures.get(key)
+    if running is not None and not running.done():
+        raise HTTPException(status_code=409, detail=f"Model {params.name} is already queued or training")
+    log_q = _TrainLog(_log_queues[job_id])
+
+    model_entry = {
+        "name": params.name,
+        "source": "trained",
+        "target_folder": str(_job_dir(job_id) / "models" / params.name),
+        "dpsgd": params.dpsgd,
+        # Store the effective epsilon (default 5.0) so the UI never shows
+        # "ε=undefined" when DP-SGD is enabled without an explicit value.
+        "target_epsilon": (params.target_epsilon or 5.0) if params.dpsgd else params.target_epsilon,
+        "train_params": params.model_dump(),
+        "status": "queued",
+    }
 
     def _train() -> None:
-        import io
         import re
         import sys as _sys
 
-        # Capture all print() / tqdm output into the log queue
-        class _StdoutCapture(io.TextIOBase):
-            def write(self, s: str) -> int:  # noqa: D102
-                line = s.strip()
-                if line:
-                    log_q.put(line)
-                return len(s)
-            def flush(self) -> None:  # noqa: D102
-                pass
-
-        old_stdout = _sys.stdout
+        _train_thread = threading.get_ident()
         _train_log_file = None  # default so the finally below never NameErrors
-        # Serialize: stdout + log_q.put patching mutate process-global state.
-        _train_lock.acquire()
-        _orig_log_q_put = log_q.put  # capture the real put while holding the lock
-        _sys.stdout = _StdoutCapture()
+        _orig_tqdm = None
+        model_entry["status"] = "training"
+        _save_job(job_id)
+        log_q.put(f"__TRAIN_START__{params.name}")
+        # print() output of this thread (the training loop, a custom handler.py) goes to this
+        # job's log; other threads' output is unaffected (see joblog.py).
+        joblog.set_sink(log_q.put)
 
         try:
             log_q.put(f"[train] Starting: {params.name}  ({params.epochs} epochs, lr={params.learning_rate})")
@@ -862,29 +956,10 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             target_folder = job_dir / "models" / params.name
             target_folder.mkdir(parents=True, exist_ok=True)
 
-            # Save training log to file
+            # Save training log to file: from here on every plain log line also goes to train.log.
             _train_log_path = target_folder / "train.log"
             _train_log_file = open(_train_log_path, "w")
-            def _log_and_save(msg):
-                _orig_log_q_put(msg)
-                if not msg.startswith("__"):
-                    _train_log_file.write(msg + "\n")
-                    _train_log_file.flush()
-            log_q.put = _log_and_save
-
-            model_entry = {
-                "name": params.name,
-                "source": "trained",
-                "target_folder": str(target_folder),
-                "dpsgd": params.dpsgd,
-                # Store the effective epsilon (default 5.0) so the UI never shows
-                # "ε=undefined" when DP-SGD is enabled without an explicit value.
-                "target_epsilon": (params.target_epsilon or 5.0) if params.dpsgd else params.target_epsilon,
-                "train_params": params.model_dump(),
-                "status": "training",
-            }
-            job["models"] = [m for m in job.get("models", []) if m["name"] != params.name]
-            job["models"].append(model_entry)
+            log_q.file = _train_log_file
 
             # ── Load CIFAR dataset & model, run training ────────────────────
             cifar_dir = leakpro_root / "examples" / "mia" / "cifar"
@@ -1052,8 +1127,7 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 save_json(_dpsgd_meta, _dpsgd_path)
                 log_q.put(f"[train] DP-SGD config saved (ε={_dpsgd_meta['target_epsilon']}, δ={_dpsgd_meta['target_delta']}, max_grad_norm={_dpsgd_meta['max_grad_norm']})")
 
-            # Monkey-patch tqdm to emit __PROGRESS__ markers
-            _orig_tqdm = None
+            # Monkey-patch tqdm to emit __PROGRESS__ markers (restored in the finally below)
             try:
                 import tqdm as _tqdm_mod
                 _OrigTqdm = _tqdm_mod.tqdm
@@ -1061,10 +1135,11 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 class _ProgressTqdm(_OrigTqdm):
                     def __init__(self, *a, **kw):
                         super().__init__(*a, **kw)
-                        # Parse "Epoch X/Y" from desc
+                        # Parse "Epoch X/Y" from desc. The patch is process-wide, so only this
+                        # training thread reports progress (an audit running meanwhile does not).
                         desc = kw.get("desc", "")
                         m = re.search(r"Epoch\s+(\d+)/(\d+)", desc or "")
-                        if m:
+                        if m and threading.get_ident() == _train_thread:
                             log_q.put(f"__PROGRESS__{params.name}|{m.group(1)}|{m.group(2)}")
 
                 _tqdm_mod.tqdm = _ProgressTqdm
@@ -1097,10 +1172,6 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                     binary=_is_binary,
                 )
                 test_eval = _default_eval(test_loader, result.model, criterion, binary=_is_binary)
-
-            # Restore tqdm
-            if _orig_tqdm:
-                _orig_tqdm[0].tqdm = _orig_tqdm[1]
 
             # Save trained model
             import json as _json
@@ -1163,7 +1234,6 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             }))
 
         except Exception as e:  # noqa: BLE001
-            model_entry = next((m for m in job.get("models", []) if m["name"] == params.name), {})
             model_entry["status"] = "error"
             _save_job(job_id)
             # The log stream shows only the frames in the operator's own code (arch.py, handler.py);
@@ -1173,15 +1243,63 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 log_q.put(line)
             _write_train_log_only(_train_log_file, traceback.format_exc())
         finally:
-            _sys.stdout = old_stdout
-            log_q.put = _orig_log_q_put
+            joblog.set_sink(None)
+            if _orig_tqdm:
+                _orig_tqdm[0].tqdm = _orig_tqdm[1]
+            log_q.file = None
             if _train_log_file is not None:
                 _train_log_file.close()
-            _train_lock.release()
-            log_q.put("__TRAIN_DONE__")
+            # The model name and outcome let the UI settle each model of a batch on its own.
+            log_q.put(f"__TRAIN_DONE__{params.name}|{model_entry.get('status', 'error')}")
 
-    _executor.submit(_train)
-    return {"ok": True, "model_name": params.name}
+    # Register the model as queued before submitting, so the worker always finds its entry.
+    previous_models = job.get("models", [])
+    job["models"] = [m for m in previous_models if m["name"] != params.name] + [model_entry]
+    try:
+        position = _submit("train", key, _train)
+    except HTTPException:
+        job["models"] = previous_models
+        raise
+    _save_job(job_id)
+    return {"ok": True, "model_name": params.name, "status": "queued", "queue_position": position}
+
+
+class _TrainLog:
+    """A training's log writer: every line goes to the job's log stream, plain lines also to train.log."""
+
+    def __init__(self, q: queue.Queue) -> None:
+        self._q = q
+        self.file: Any = None  # the open train.log, once the model folder exists
+
+    def put(self, msg: str) -> None:
+        self._q.put(msg)
+        if self.file is not None and not msg.startswith("__"):
+            try:
+                self.file.write(msg + "\n")
+                self.file.flush()
+            except (OSError, ValueError):
+                pass  # an unwritable train.log must not stop the training
+
+
+@app.post("/jobs/{job_id}/models/{model_name}/cancel")
+async def cancel_training(job_id: str, model_name: str) -> dict:
+    """Cancel a training that is still waiting for the training worker (409 once it has started)."""
+    job = _get_job(job_id)
+    model_name = safe_name(model_name, "model_name")
+    cancelled = _cancel_waiting("train", f"{job_id}/{model_name}")
+    if cancelled is False:
+        raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
+    if cancelled is None:
+        raise HTTPException(status_code=409, detail=f"Model {model_name} is not queued for training.")
+    for model in job.get("models", []):
+        if model["name"] == model_name:
+            model["status"] = "error"
+            model["error"] = "cancelled"
+    _save_job(job_id)
+    log_q = _log_queues[job_id]
+    log_q.put(f"[train] Cancelled before it started: {model_name}")
+    log_q.put(f"__TRAIN_DONE__{model_name}|cancelled")
+    return {"ok": True, "model_name": model_name, "status": "error"}
 
 
 # ---------------------------------------------------------------------------
@@ -1221,15 +1339,40 @@ async def set_attack_config(job_id: str, configs: list[ModelAttackConfig]) -> di
 @app.post("/jobs/{job_id}/start")
 async def start_audit(job_id: str) -> dict:
     job = _get_job(job_id)
-    if job["status"] == JobStatus.running:
-        raise HTTPException(status_code=409, detail="Audit already running")
-    # Claim the job synchronously: the worker only sets `running` once it starts,
-    # so without this, rapid repeat calls all pass the check and all get queued.
-    job["status"] = JobStatus.running
-    _save_job(job_id)
+    status = _job_status(job)
+    if status in (JobStatus.queued, JobStatus.running):
+        raise HTTPException(status_code=409, detail=f"Audit already {status.value}")
+    # Claim the job synchronously as queued: the worker sets `running` when it actually
+    # starts, so repeat calls in between get 409 instead of queuing a second audit.
+    previous = job.get("status", JobStatus.pending)
+    job["status"] = JobStatus.queued
+    job.pop("error", None)
     log_q = _log_queues[job_id]
-    _executor.submit(run_audit_job, job_id, _job_dir(job_id), job, log_q, _save_job)
-    return {"ok": True}
+    try:
+        position = _submit("audit", job_id,
+                           lambda: run_audit_job(job_id, _job_dir(job_id), job, log_q, _save_job))
+    except HTTPException:
+        job["status"] = previous
+        raise
+    _save_job(job_id)
+    return {"ok": True, "status": JobStatus.queued.value, "queue_position": position}
+
+
+@app.post("/jobs/{job_id}/cancel")
+async def cancel_audit(job_id: str) -> dict:
+    """Cancel an audit that is still waiting for a worker (409 once it has started)."""
+    job = _get_job(job_id)
+    status = _job_status(job)
+    if status == JobStatus.running:
+        raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
+    if status != JobStatus.queued:
+        raise HTTPException(status_code=409, detail=f"Audit is not queued (status: {status.value}).")
+    if _cancel_waiting("audit", job_id) is False:
+        raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
+    job["status"] = JobStatus.pending
+    _save_job(job_id)
+    _log_queues[job_id].put("[worker] Audit cancelled before it started")
+    return {"ok": True, "status": JobStatus.pending.value}
 
 
 # ---------------------------------------------------------------------------
@@ -1426,16 +1569,21 @@ async def log_stream(websocket: WebSocket, job_id: str) -> None:
     await websocket.accept()
     log_q = _log_queues[job_id]
     loop = asyncio.get_event_loop()
+    last_status: JobStatus | None = None
     try:
         while True:
             try:
                 msg = await loop.run_in_executor(None, lambda: log_q.get(timeout=0.2))
                 await websocket.send_text(msg)
             except queue.Empty:
-                status = _jobs[job_id]["status"]
+                status = _job_status(_jobs[job_id])
                 if status in (JobStatus.done, JobStatus.failed):
-                    await websocket.send_text(f"__STATUS__{status}")
+                    await websocket.send_text(f"__STATUS__{status.value}")
                     break
+                # queued -> running, or back to pending when a queued audit is cancelled
+                if status != last_status:
+                    await websocket.send_text(f"__STATUS__{status.value}")
+                    last_status = status
                 await asyncio.sleep(0.1)
     except WebSocketDisconnect:
         pass

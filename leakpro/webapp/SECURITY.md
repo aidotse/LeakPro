@@ -26,7 +26,16 @@ in formats that cannot run code (see below). Nothing in the backend uses
 | CORS + WebSocket origin allowlist | `localhost:5173`, `localhost:8000` | `LEAKPRO_WEBAPP_ORIGINS` |
 | Server-side path endpoints confined | the LeakPro repo root | `LEAKPRO_WEBAPP_DATA_ROOTS` |
 | Upload size cap | 2048 MB | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` |
+| Concurrent audits | 1 (values > 1 unsafe until jobs run in separate processes) | `LEAKPRO_WEBAPP_AUDIT_WORKERS` |
+| Waiting trainings / audits | 8 each, then `429` | `LEAKPRO_WEBAPP_MAX_QUEUED` |
 | Docker port binding | `127.0.0.1` only | `docker-compose.yml` |
+
+All settings are described in [README.md](README.md#configuration).
+
+Training and audits run in separate worker pools, so queued trainings cannot
+keep an audit from starting. Waiting work can be cancelled; work that has
+started cannot, because it runs in a thread of the backend process (stopping
+it needs one process per job, which is not built yet).
 
 `model_name` and `TrainParams.name` are validated as single path components
 (`security.safe_name`) because they are joined into filesystem paths that create
