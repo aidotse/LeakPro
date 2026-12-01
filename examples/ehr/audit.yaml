@@ -1,0 +1,54 @@
+##
+## Copyright 2023-2026 Lindholmen Science Park AB
+## SPDX-License-Identifier: Apache-2.0
+##
+## EHR synthetic-data audit.
+##
+## Unlike mia/gia/minv this audit attacks a dataset rather than a trained
+## model, so there is no `target:` section -- LeakPro's config schema allows
+## it to be omitted when attack_type is "synthetic".
+##
+## Run with:
+##   from leakpro.leakpro import LeakPro
+##   from leakpro.input_handler.ehr_handler import EHRHandler
+##   LeakPro(EHRHandler, "examples/ehr/audit.yaml").run_audit()
+##
+## The canonical schema must already be populated in PostgreSQL. See README.md
+## in this directory for setup; the sample itself is supplied separately.
+##
+audit:
+  random_seed: 42
+  attack_type: "synthetic"
+  data_modality: "ehr"
+  output_dir: "./output_leakpro"
+  attack_list:
+    # One entry per family gives its own report section and lets an audit run
+    # a subset. Every family is the same computation the engine runs itself,
+    # so splitting them changes nothing about the numbers.
+    #
+    # Each entry may carry its family's typed settings (validated; unknown
+    # keys fail loudly). Absent keys take the engine defaults -- e.g. the
+    # disclosure entry below could tighten the workload:
+    #     - attack: disclosure
+    #       inference_attacks: 50
+    #       inference_reps: 3
+    #       singling_out_attacks: 20
+    #       singling_out_reps: 3
+    #       singling_out_max_attempts: 200000
+    - attack: record_linkage
+    - attack: section_linkage
+    - attack: clinician_attribution
+    - attack: disclosure
+    - attack: verbatim
+    - attack: pii
+    # Timing-only linkage: every representation against every distance. The
+    # full table ships, null cells included.
+    - attack: temporal
+    # Patient-level aggregation: keep the structural-only experiment as a
+    # comparison; the primary table pools section text through notes, adds
+    # relative-time visit events and structural features, then scores its
+    # uncompressed, PCA, and Gaussian-copula views. The SQL source must already
+    # contain both synthetic and mock cohorts.
+    - attack: aggregation
+    # Or run everything in one entry instead:
+    # - attack: ehr_audit

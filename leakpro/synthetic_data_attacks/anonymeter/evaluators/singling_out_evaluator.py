@@ -18,6 +18,16 @@ from leakpro.utils.logger import logger
 rng = np.random.default_rng()
 
 
+def _resolve_rng(explicit: Optional[np.random.Generator]) -> np.random.Generator:
+    """Return ``explicit`` if given, else the module-level generator.
+
+    The fallback reads the module attribute through ``globals()`` so it keeps
+    honouring runtime patches of ``<module>.rng`` while the local ``rng``
+    parameter shadows the global name.
+    """
+    return explicit if explicit is not None else globals()["rng"]
+
+
 def escape_quotes(*, input: str) -> str:
     """Function escapes quotes for given input string."""
     return input.replace('"', '\\"').replace("'", "\\'")
@@ -88,8 +98,9 @@ def query_equality_expression(col: str, val: Any, dtype: np.dtype) -> str:  # no
     return query
 
 
-def random_operator(*, data_type: str) -> str:
+def random_operator(*, data_type: str, rng: Optional[np.random.Generator] = None) -> str:
     """Function returns a random operator for given input data_type."""
+    rng = _resolve_rng(rng)
     if data_type == "categorical":
         ops = ["==", "!="]
     elif data_type == "boolean":
@@ -101,15 +112,23 @@ def random_operator(*, data_type: str) -> str:
     return rng.choice(ops)
 
 
-def random_query(*, unique_values: Dict[str, List[Any]], dtypes: "pd.DataFrame", cols: List[str]) -> str:
+def random_query(
+    *,
+    unique_values: Dict[str, List[Any]],
+    dtypes: "pd.DataFrame",
+    cols: List[str],
+    rng: Optional[np.random.Generator] = None,
+) -> str:
     """Function returns a random query for given columns.
 
     Args:
         unique_values: Dictionary mapping column names to their unique values (numpy arrays).
         dtypes: DataFrame dtypes Series for dtype-aware type detection.
         cols: List of column names to include in the query.
+        rng: Optional generator; falls back to the module-level RNG.
 
     """
+    rng = _resolve_rng(rng)
     query = []
     for col in cols:
         # Get values and choose a value
@@ -118,25 +137,32 @@ def random_query(*, unique_values: Dict[str, List[Any]], dtypes: "pd.DataFrame",
         dtype = dtypes[col]
         # NaNs
         if pd.isna(val):
-            sub_query = f"{random_operator(data_type='boolean')}{col}.isna()"
+            sub_query = f"{random_operator(data_type='boolean', rng=rng)}{col}.isna()"
         # Boolean
         elif is_bool_dtype(dtype):
-            sub_query = f"{random_operator(data_type='boolean')}{col}"
+            sub_query = f"{random_operator(data_type='boolean', rng=rng)}{col}"
         # Numerical
         elif is_numeric_dtype(dtype):
             lit = _format_literal_for_query(val, dtype)
-            sub_query = f"{col}{random_operator(data_type='numerical')}{lit}"
+            sub_query = f"{col}{random_operator(data_type='numerical', rng=rng)}{lit}"
         # Categorical / string
         else:
             lit = _format_literal_for_query(val, dtype)
-            sub_query = f"{col}.isna()" if lit is None else f"{col}{random_operator(data_type='categorical')}{lit}"
+            sub_query = f"{col}.isna()" if lit is None else f"{col}{random_operator(data_type='categorical', rng=rng)}{lit}"
         # Append to query
         query.append(sub_query)
     return " & ".join(query)
 
 
-def random_queries(*, df: pd.DataFrame, n_queries: int, n_cols: int) -> List[str]:
+def random_queries(
+    *,
+    df: pd.DataFrame,
+    n_queries: int,
+    n_cols: int,
+    rng: Optional[np.random.Generator] = None,
+) -> List[str]:
     """Function returns n_queries random queries each with size n_cols on df as input."""
+    rng = _resolve_rng(rng)
     # Get unique_values
     unique_values = {col: df[col].unique() for col in df.columns}
     dtypes = df.dtypes
@@ -147,7 +173,7 @@ def random_queries(*, df: pd.DataFrame, n_queries: int, n_cols: int) -> List[str
         # Get random columns
         random_cols = rng.choice(df.columns, size=n_cols, replace=False).tolist()
         # Get random query
-        query = random_query(unique_values=unique_values, dtypes=dtypes, cols=random_cols)
+        query = random_query(unique_values=unique_values, dtypes=dtypes, cols=random_cols, rng=rng)
         # Append to queries
         queries.append(query)
     return queries
@@ -221,17 +247,29 @@ class UniqueSinglingOutQueries(BaseModel):
                 self.count += 1
 
 
-def naive_singling_out_attack(*, ori: pd.DataFrame, syn: pd.DataFrame, n_attacks: int, n_cols: int) -> UniqueSinglingOutQueries:
+def naive_singling_out_attack(
+    *,
+    ori: pd.DataFrame,
+    syn: pd.DataFrame,
+    n_attacks: int,
+    n_cols: int,
+    rng: Optional[np.random.Generator] = None,
+) -> UniqueSinglingOutQueries:
     """Naive singling-out attack function.
 
     Function returns a UniqueSinglingOutQueries object, with succesful singling out queries and count.
     """
     # Get random queries and evaluate
-    queries = random_queries(df=syn, n_queries=n_attacks, n_cols=n_cols)
+    queries = random_queries(df=syn, n_queries=n_attacks, n_cols=n_cols, rng=rng)
     return UniqueSinglingOutQueries(df=ori).evaluate_queries(queries=queries)
 
 
-def univariate_singling_out_queries(*, df: pd.DataFrame, n_queries: int) -> List[str]:
+def univariate_singling_out_queries(
+    *,
+    df: pd.DataFrame,
+    n_queries: int,
+    rng: Optional[np.random.Generator] = None,
+) -> List[str]:
     """Function to generate singling out queries from univariate rare attributes.
 
     Parameters
@@ -240,6 +278,8 @@ def univariate_singling_out_queries(*, df: pd.DataFrame, n_queries: int) -> List
         Input dataframe from which queries will be generated.
     n_queries: int
         Number of queries to generate.
+    rng: np.random.Generator, optional
+        Generator used for the candidate shuffle; falls back to the module-level RNG.
 
     Returns
     -------
@@ -247,6 +287,7 @@ def univariate_singling_out_queries(*, df: pd.DataFrame, n_queries: int) -> List
         The singling out queries.
 
     """
+    rng = _resolve_rng(rng)
     # Placeholder candidate queries
     can_queries = []
     # Iterate through df.columns
@@ -275,8 +316,16 @@ def univariate_singling_out_queries(*, df: pd.DataFrame, n_queries: int) -> List
     return queries.queries
 
 
-def query_from_record(*, record: pd.Series, dtypes: pd.Series, columns: List[str], medians: Optional[pd.Series]) -> str:
+def query_from_record(
+    *,
+    record: pd.Series,
+    dtypes: pd.Series,
+    columns: List[str],
+    medians: Optional[pd.Series],
+    rng: Optional[np.random.Generator] = None,
+) -> str:
     """Construct a query from a record."""
+    rng = _resolve_rng(rng)
     query = []
     for col in columns:
         if pd.isna(record[col]):
@@ -301,7 +350,13 @@ def query_from_record(*, record: pd.Series, dtypes: pd.Series, columns: List[str
     return " & ".join(query)
 
 
-def multivariate_singling_out_queries(df: pd.DataFrame, n_queries: int, n_cols: int, max_attempts: Optional[int]) -> List[str]:
+def multivariate_singling_out_queries(
+    df: pd.DataFrame,
+    n_queries: int,
+    n_cols: int,
+    max_attempts: Optional[int],
+    rng: Optional[np.random.Generator] = None,
+) -> List[str]:
     """Function that generates singling out queries from a combination of attributes.
 
     Parameters
@@ -318,6 +373,8 @@ def multivariate_singling_out_queries(df: pd.DataFrame, n_queries: int, n_cols: 
         the requested `n_queries` singling out queries. Parameter
         caps the total number of query generation attempts.
         If `max_attempts` is None, no limit will be imposed.
+    rng: np.random.Generator, optional
+        Generator driving record/column/operator draws; falls back to the module-level RNG.
 
     Returns
     -------
@@ -325,6 +382,7 @@ def multivariate_singling_out_queries(df: pd.DataFrame, n_queries: int, n_cols: 
         The singling out queries.
 
     """
+    rng = _resolve_rng(rng)
     # Set medians and n_attemps
     medians = df.median(numeric_only=True)
     n_attempts = 0
@@ -344,7 +402,7 @@ def multivariate_singling_out_queries(df: pd.DataFrame, n_queries: int, n_cols: 
         record = df.iloc[rng.integers(df.shape[0])]
         columns = rng.choice(df.columns, size=n_cols, replace=False).tolist()
         # Construct query
-        query = query_from_record(record=record, dtypes=df.dtypes, columns=columns, medians=medians)
+        query = query_from_record(record=record, dtypes=df.dtypes, columns=columns, medians=medians, rng=rng)
         # Check query and append
         queries.check_and_append(query=query)
         # Add to n_attempts
@@ -353,17 +411,25 @@ def multivariate_singling_out_queries(df: pd.DataFrame, n_queries: int, n_cols: 
 
 
 def main_singling_out_attack(
-    ori: pd.DataFrame, syn: pd.DataFrame, n_attacks: int, n_cols: int, max_attempts: Optional[int]
+    ori: pd.DataFrame,
+    syn: pd.DataFrame,
+    n_attacks: int,
+    n_cols: int,
+    max_attempts: Optional[int],
+    rng: Optional[np.random.Generator] = None,
 ) -> UniqueSinglingOutQueries:
     """Main singling-out attack function.
 
     Function returns a UniqueSinglingOutQueries object, with succesful singling out queries and count.
     """
+    rng = _resolve_rng(rng)
     # Get queries (depends on n_cols)
     if n_cols == 1:
-        queries = univariate_singling_out_queries(df=syn, n_queries=n_attacks)
+        queries = univariate_singling_out_queries(df=syn, n_queries=n_attacks, rng=rng)
     else:
-        queries = multivariate_singling_out_queries(df=syn, n_queries=n_attacks, n_cols=n_cols, max_attempts=max_attempts)
+        queries = multivariate_singling_out_queries(
+            df=syn, n_queries=n_attacks, n_cols=n_cols, max_attempts=max_attempts, rng=rng
+        )
     # Warning message
     if len(queries) < n_attacks:
         print(  # noqa: T201
@@ -424,7 +490,10 @@ class SinglingOutEvaluator(BaseModel):
         If the number of unique values in any numerically valued columns does not exceed this threshold,
         the corresponding column dtype will be set (and treated) as category.
     numerical_to_categorical: bool, default is True
-        If True, numerical columns with <= categorical_threshold unique values are converted to categorical.
+        If True, numerical columns with <= categorical_threshold values are converted to categorical.
+    seed : int, optional
+        Seed for the query-generation RNG. When None (default), draws come from
+        the module-level generator, preserving legacy unseeded behaviour.
     main_queries: UniqueSinglingOutQueries, optional
         UniqueSinglingOutQueries object holding main attack queries and count.
         Parameter will be set in evaluate method.
@@ -446,6 +515,7 @@ class SinglingOutEvaluator(BaseModel):
     max_attempts: Optional[int] = 10_000_000
     categorical_threshold: int = 2
     numerical_to_categorical: bool = True
+    seed: Optional[int] = None
     # Following parameters are set in evaluate method
     main_queries: Optional[UniqueSinglingOutQueries] = None
     naive_queries: Optional[UniqueSinglingOutQueries] = None
@@ -466,12 +536,17 @@ class SinglingOutEvaluator(BaseModel):
 
     def evaluate(self: Self) -> EvaluationResults:
         """Run the singling-out attacks (main and naive) and set and return results."""
+        # One generator per evaluator, consumed in order: main and naive draws
+        # stay distinct from each other but reproduce exactly for a fixed seed.
+        rng = np.random.default_rng(self.seed) if self.seed is not None else None
         # Main singling-out attack
         self.main_queries = main_singling_out_attack(
-            ori=self.ori, syn=self.syn, n_attacks=self.n_attacks, n_cols=self.n_cols, max_attempts=self.max_attempts
+            ori=self.ori, syn=self.syn, n_attacks=self.n_attacks, n_cols=self.n_cols, max_attempts=self.max_attempts, rng=rng
         )
         # Naive singling-out attack
-        self.naive_queries = naive_singling_out_attack(ori=self.ori, syn=self.syn, n_attacks=self.n_attacks, n_cols=self.n_cols)
+        self.naive_queries = naive_singling_out_attack(
+            ori=self.ori, syn=self.syn, n_attacks=self.n_attacks, n_cols=self.n_cols, rng=rng
+        )
         # Set results
         self.results = EvaluationResults(
             n_main_total=self.main_queries.len_passed_queries,
