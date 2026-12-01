@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import sys
 import threading
 import uuid
@@ -17,32 +16,9 @@ from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json
 
 from . import joblog
-from .errors import NoTracebackFormatter, client_error, new_error_id, user_code_traceback
+from .errors import client_error, new_error_id, user_code_traceback
 
 logger = logging.getLogger("leakpro.webapp.worker")
-
-
-# ---------------------------------------------------------------------------
-# Log capture
-# ---------------------------------------------------------------------------
-
-class _QueueHandler(logging.Handler):
-    """Copies ``leakpro`` log records to a job's log stream, without tracebacks.
-
-    Records from ``leakpro.webapp.*`` are server-side diagnostics (e.g. the full traceback behind a
-    client_error id) and are skipped; exception and stack text is never formatted, because the log
-    stream is client-visible. Both stay in the server log.
-    """
-
-    def __init__(self, q: queue.Queue) -> None:
-        super().__init__()
-        self._q = q
-        self.setFormatter(NoTracebackFormatter("%(asctime)s  %(levelname)-8s  %(message)s"))
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if record.name == "leakpro.webapp" or record.name.startswith("leakpro.webapp."):
-            return
-        self._q.put(self.format(record))
 
 
 # ---------------------------------------------------------------------------
@@ -165,14 +141,15 @@ def run_audit_job(
     job_id: str,
     job_dir: Path,
     job_state: dict[str, Any],
-    log_q: queue.Queue,
+    log_q: Any,
     save_job: Any = None,
 ) -> None:
-    """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place."""
-    leakpro_logger = logging.getLogger("leakpro")
-    handler = _QueueHandler(log_q)
-    leakpro_logger.addHandler(handler)
-    # print() output of this thread goes to this job's log (see joblog.py).
+    """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place.
+
+    ``log_q`` is the job's log (a :class:`joblog.JobLog`, or anything with ``put``).
+    """
+    # print() output and leakpro log records of this thread go to this job's log; other jobs'
+    # records do not (see joblog.py).
     joblog.set_sink(log_q.put)
 
     try:
@@ -392,7 +369,6 @@ def run_audit_job(
             log_q.put(line)
     finally:
         joblog.set_sink(None)
-        leakpro_logger.removeHandler(handler)
 
 
 def _serialise_result(r: Any) -> dict:

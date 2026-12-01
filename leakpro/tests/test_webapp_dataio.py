@@ -371,7 +371,7 @@ class TestUploadEndpoint:
     def test_npz_upload_trains(self: Self) -> None:
         """Regression for #473: /train must read the converted upload and write JSON metadata."""
         import io
-        import queue
+        import time
 
         from leakpro.webapp.backend import main as backend_main
 
@@ -396,17 +396,16 @@ class TestUploadEndpoint:
                                 "f_train": 0.5, "f_test": 0.5, "dpsgd": False})
         assert res.status_code == 200, res.text
 
-        log_q = backend_main._log_queues[job_id]
-        lines = []
-        while True:
-            try:
-                line = log_q.get(timeout=120)
-            except queue.Empty:
+        job_log = backend_main._job_logs[job_id]
+        lines, cursor = [], res.json()["log_seq"]
+        deadline = time.monotonic() + 120
+        while not (lines and lines[-1].startswith("__TRAIN_DONE__")):
+            if time.monotonic() > deadline:
                 pytest.fail("training did not finish; log so far:\n" + "\n".join(lines))
-            lines.append(line)
-            if line.startswith("__TRAIN_DONE__"):
-                assert line == "__TRAIN_DONE__m1|ready", "\n".join(lines)
-                break
+            job_log.wait(cursor, timeout=1)
+            new, cursor, _ = job_log.read(cursor)
+            lines += new
+        assert lines[-1] == "__TRAIN_DONE__m1|ready", "\n".join(lines)
         failed = [ln for ln in lines if ln.startswith("[train] FAILED")]
         assert not failed, "\n".join(lines)
 

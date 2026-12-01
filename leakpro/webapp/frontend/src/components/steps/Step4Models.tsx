@@ -374,19 +374,40 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
 
     // Only train the cards that are currently shown (not already-trained models)
     const toTrain = [...cards];
-    const byName = new Map(toTrain.map((p) => [p.name, p]));
     const entry = (params: TrainParams, status: ModelEntry["status"]): ModelEntry => ({
       name: params.name, source: "trained", status,
       dpsgd: params.dpsgd, targetEpsilon: params.target_epsilon, trainParams: params,
     });
 
+    // Submit the whole batch first. The first log_seq marks where this batch's lines start in the
+    // job log; the socket below streams from there, so it sees every line of the batch (even of a
+    // model that finished before the socket connected) and nothing from earlier trainings.
+    const byName = new Map<string, TrainParams>();
+    let since: number | undefined;
+    for (const params of toTrain) {
+      // Mark only this batch as "queued" — don't touch already-ready models
+      onAdded(entry(params, "queued"));
+      try {
+        const res = await api.trainModel(jobId, params);
+        byName.set(params.name, params);
+        if (since === undefined) since = res.log_seq;
+      } catch (e) {
+        // 409 (already queued or training) or 429 (too many trainings waiting): not submitted.
+        onAdded(entry(params, "error"));
+        setTrainError(`${params.name}: ${errorDetail(e)}`);
+      }
+    }
+    if (byName.size === 0) {
+      setTraining(false);
+      return;
+    }
+
     // The backend trains one model at a time and emits __TRAIN_DONE__<name>|<outcome> for each
     // (ready, error, or cancelled while queued), so count them and only close the socket once the
     // whole batch has settled — otherwise later models' __METRICS__ (and their plots) are dropped.
-    let expected = toTrain.length;
     let doneCount = 0;
 
-    const ws = new WebSocket(logsSocketUrl(jobId));
+    const ws = new WebSocket(logsSocketUrl(jobId, since));
     wsRef.current = ws;
 
     const finish = () => {
@@ -424,7 +445,7 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
         if (!params) return;  // not part of this batch
         onAdded(entry(params, outcome === "ready" ? "ready" : "error"));
         doneCount += 1;
-        if (doneCount >= expected) finish();
+        if (doneCount >= byName.size) finish();
         return;
       }
       setLogs((prev) => [...prev, msg]);
@@ -432,20 +453,6 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
 
     ws.onclose = () => { setTraining(false); setProgress(null); };
     ws.onerror = () => { ws.close(); };
-
-    for (const params of toTrain) {
-      // Mark only this batch as "queued" — don't touch already-ready models
-      onAdded(entry(params, "queued"));
-      try {
-        await api.trainModel(jobId, params);
-      } catch (e) {
-        // 409 (already queued or training) or 429 (too many trainings waiting): not submitted.
-        onAdded(entry(params, "error"));
-        setTrainError(`${params.name}: ${errorDetail(e)}`);
-        expected -= 1;
-      }
-    }
-    if (doneCount >= expected) finish();  // nothing (left) to wait for
   };
 
   const pct = progress ? Math.round((progress.epoch / progress.total) * 100) : 0;

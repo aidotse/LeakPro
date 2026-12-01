@@ -6,6 +6,13 @@ or train target models, pick attacks, run the audit and compare the results.
 It is **tooling for one trusted operator**, not a multi-user service. Read
 [SECURITY.md](SECURITY.md) before running it anywhere but your own machine.
 
+## Trust model: one token = one operator = every job
+
+There are no user accounts and no per-job permissions. Anyone holding the token can list, read,
+modify, run and delete **every** job on the backend, including the Python code uploaded to it
+(`arch.py`, `handler.py`), which runs inside the backend process. Do not share the token. If several
+people need to be kept apart, run one backend (with its own token and jobs directory) per person.
+
 ## Running it
 
 ### Local (development)
@@ -40,8 +47,10 @@ All settings are environment variables read when the backend starts.
 |---|---|---|
 | `LEAKPRO_WEBAPP_TOKEN` | generated, printed at startup | Bearer token for every API request. |
 | `LEAKPRO_WEBAPP_ORIGINS` | `localhost`/`127.0.0.1` on ports 5173 and 8000 | Comma-separated CORS and WebSocket origin allowlist. |
-| `LEAKPRO_WEBAPP_DATA_ROOTS` | the repository root | Comma-separated directories the server-side `*-path` endpoints may read from. |
+| `LEAKPRO_WEBAPP_DATA_ROOTS` | `<repo>/examples` | Comma-separated directories the server-side `*-path` endpoints ("path on the server" in the UI) may read from. The jobs directory, the upload spool and the cache directory are always refused, even inside a data root. |
 | `LEAKPRO_WEBAPP_JOBS_DIR` | `<repo>/webapp_jobs` | Where jobs (uploads, models, results) are stored. |
+| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` | Runtime downloads and caches, kept out of the source tree. |
+| `LEAKPRO_WEBAPP_LOG_LINES` | `5000` | Lines of each job's log kept in memory for the live log view. |
 | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap. |
 | `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are unsafe** for now: concurrent audits share one Python process (`sys.path`, `sys.modules`, GPU memory). |
 | `LEAKPRO_WEBAPP_MAX_QUEUED` | `8` | Trainings, and separately audits, that may wait for a worker. Further `/train` or `/start` calls get `429`. |
@@ -58,5 +67,11 @@ A job or training that has **started cannot be stopped** (the API answers `409`)
 thread of the backend process, and Python cannot kill a thread. Restart the backend to stop it;
 on restart, running jobs are marked failed and queued audits go back to `pending`.
 
-What each job prints goes to that job's own log stream (and, for training, to the model's
-`train.log`), even while another job runs.
+## Live logs
+
+What a job prints, and what LeakPro logs while running it, goes to that job's own log (and, for
+training, to the model's `train.log`), even while another job runs. Every browser tab on a job gets
+every line, and a tab that connects later first gets the last `LEAKPRO_WEBAPP_LOG_LINES` lines.
+
+Before this release the default `LEAKPRO_WEBAPP_DATA_ROOTS` was the whole repository. If you point
+the UI at server paths outside `examples/`, set the variable to include them.

@@ -32,8 +32,8 @@ def _wait_for(cond: Callable[[], bool], timeout: float = 30.0, what: str = "cond
 
 
 def _drain(q: object) -> list[str]:
-    """Every line currently in a job's log queue."""
-    return list(q.queue)  # type: ignore[attr-defined]
+    """Every line currently buffered in a job's log."""
+    return q.read(0)[0]  # type: ignore[attr-defined]
 
 
 class _Jobs:
@@ -138,7 +138,9 @@ class TestQueuedStatus(_Jobs):
         _wait_for(lambda: self.status(first) == "running", what="first audit to start")
 
         res = self.start(second)
-        assert res.status_code == 200 and res.json() == {"ok": True, "status": "queued", "queue_position": 1}
+        assert res.status_code == 200
+        assert {k: res.json()[k] for k in ("ok", "status", "queue_position")} == \
+            {"ok": True, "status": "queued", "queue_position": 1}
         assert self.status(second) == "queued"
         assert self.client.get(f"/jobs/{second}/status", headers=self.auth).json()["queue_position"] == 1
         assert self.start(second).status_code == 409
@@ -158,7 +160,8 @@ class TestQueuedStatus(_Jobs):
         assert self.train(job_id, "a").json()["status"] == "queued"
         _wait_for(lambda: self.model_status(job_id, "a") == "training", what="training to start")
         res = self.train(job_id, "b")
-        assert res.json() == {"ok": True, "model_name": "b", "status": "queued", "queue_position": 1}
+        assert {k: res.json()[k] for k in ("ok", "model_name", "status", "queue_position")} == \
+            {"ok": True, "model_name": "b", "status": "queued", "queue_position": 1}
         assert self.model_status(job_id, "b") == "queued"
         assert self.train(job_id, "b").status_code == 409  # already queued
 
@@ -166,7 +169,7 @@ class TestQueuedStatus(_Jobs):
         assert res.status_code == 200
         model_b = next(m for m in self.main._jobs[job_id]["models"] if m["name"] == "b")
         assert model_b["status"] == "error" and model_b["error"] == "cancelled"
-        assert "__TRAIN_DONE__b|cancelled" in _drain(self.main._log_queues[job_id])
+        assert "__TRAIN_DONE__b|cancelled" in _drain(self.main._job_logs[job_id])
 
         res = self.client.post(f"/jobs/{job_id}/models/a/cancel", headers=self.auth)
         assert res.status_code == 409 and "cannot be cancelled" in res.json()["detail"]
@@ -206,13 +209,13 @@ class TestStdoutRouting(_Jobs):
             train_job, audit_job = self.new_job(), self.new_job()
             self.train(train_job, "a")
             self.start(audit_job)
-            _wait_for(lambda: self.train_marker in _drain(self.main._log_queues[train_job])
-                      and self.audit_marker in _drain(self.main._log_queues[audit_job]), what="both markers")
+            _wait_for(lambda: self.train_marker in _drain(self.main._job_logs[train_job])
+                      and self.audit_marker in _drain(self.main._job_logs[audit_job]), what="both markers")
             print("MAIN-THREAD-MARKER")  # noqa: T201 - not a job thread: reaches neither job
-            assert self.audit_marker not in _drain(self.main._log_queues[train_job])
-            assert self.train_marker not in _drain(self.main._log_queues[audit_job])
+            assert self.audit_marker not in _drain(self.main._job_logs[train_job])
+            assert self.train_marker not in _drain(self.main._job_logs[audit_job])
             for job_id in (train_job, audit_job):
-                assert "MAIN-THREAD-MARKER" not in _drain(self.main._log_queues[job_id])
+                assert "MAIN-THREAD-MARKER" not in _drain(self.main._job_logs[job_id])
             # The training's print also lands in its train.log on disk.
             train_log = self.jobs_root / train_job / "models" / "a" / "train.log"
             assert self.train_marker in train_log.read_text()

@@ -24,7 +24,7 @@ in formats that cannot run code (see below). Nothing in the backend uses
 |---|---|---|
 | Bearer token on every `/jobs` route | generated per run, printed at startup | `LEAKPRO_WEBAPP_TOKEN` |
 | CORS + WebSocket origin allowlist | `localhost:5173`, `localhost:8000` | `LEAKPRO_WEBAPP_ORIGINS` |
-| Server-side path endpoints confined | the LeakPro repo root | `LEAKPRO_WEBAPP_DATA_ROOTS` |
+| Server-side path endpoints confined | `<repo>/examples`; the job store, upload spool and cache are always refused | `LEAKPRO_WEBAPP_DATA_ROOTS` |
 | Upload size cap | 2048 MB | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` |
 | Concurrent audits | 1 (values > 1 unsafe until jobs run in separate processes) | `LEAKPRO_WEBAPP_AUDIT_WORKERS` |
 | Waiting trainings / audits | 8 each, then `429` | `LEAKPRO_WEBAPP_MAX_QUEUED` |
@@ -73,6 +73,26 @@ uvicorn leakpro.webapp.backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 The UI prompts for the token once and stores it in `localStorage`.
+
+## Trust model: one token = one operator = every job
+
+There are no users and no per-job permissions. The token is the only
+credential, and whoever holds it can list, read, modify, run and delete
+**every** job on the backend: its datasets, models, results and uploaded code.
+Jobs are not isolated from each other: uploaded code runs inside the backend
+process and can reach every job and the token. Giving one job to someone
+means giving them all of them. If people need to be kept apart, run one backend
+(own token, own `LEAKPRO_WEBAPP_JOBS_DIR`) per person.
+
+Real isolation between jobs needs each job's uploaded code to run in its own
+sandboxed process without the token and with access to its own job only. That
+is not built yet (red-team finding F-20). What the backend does enforce today:
+
+- the server-side path endpoints never read the job store, so one job cannot
+  be pointed at another job's files (`LEAKPRO_WEBAPP_DATA_ROOTS` defaults to
+  `<repo>/examples`, not the whole repository);
+- each job's live log only contains that job's output, and every client on a
+  job sees all of it.
 
 ## What is deliberately still possible
 

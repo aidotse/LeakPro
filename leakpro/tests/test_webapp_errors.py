@@ -14,6 +14,7 @@ import json
 import logging
 import queue
 import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -138,13 +139,14 @@ class TestRedaction:
 
 def test_job_log_handler_drops_tracebacks() -> None:
     """Library records reach the job log stream without traceback text; server diagnostics not at all."""
-    from leakpro.webapp.backend.worker import _QueueHandler
+    from leakpro.webapp.backend import joblog
 
-    q: queue.Queue = queue.Queue()
-    handler = _QueueHandler(q)
+    lines: list[str] = []
+    handler = joblog.JobLogHandler()
     lib_logger, server_logger = logging.getLogger("leakpro.test_lib"), logging.getLogger("leakpro.webapp")
     lib_logger.addHandler(handler)
     server_logger.addHandler(handler)
+    joblog.set_sink(lines.append)  # this thread acts as a job's worker
     try:
         try:
             _library_failure()
@@ -152,9 +154,9 @@ def test_job_log_handler_drops_tracebacks() -> None:
             lib_logger.exception("library step failed")
             server_logger.exception("server-side diagnostic")
     finally:
+        joblog.set_sink(None)
         lib_logger.removeHandler(handler)
         server_logger.removeHandler(handler)
-    lines = list(q.queue)
     assert len(lines) == 1 and "library step failed" in lines[0], lines
     assert "Traceback" not in lines[0] and SECRET not in lines[0]
 
@@ -309,16 +311,15 @@ class TestUserCodeErrors(_WithClient):
                                json={"name": "m1", "epochs": 1, "batch_size": 8})
         assert res.status_code == 200, res.text
 
-        log_q = self.main._log_queues[job_id]
-        lines = []
-        while True:
-            try:
-                line = log_q.get(timeout=120)
-            except queue.Empty:
+        job_log = self.main._job_logs[job_id]
+        lines, cursor = [], res.json()["log_seq"]
+        deadline = time.monotonic() + 120
+        while not (lines and lines[-1].startswith("__TRAIN_DONE__")):
+            if time.monotonic() > deadline:
                 pytest.fail("training did not finish; log so far:\n" + "\n".join(lines))
-            if line.startswith("__TRAIN_DONE__"):
-                break
-            lines.append(line)
+            job_log.wait(cursor, timeout=1)
+            new, cursor, _ = job_log.read(cursor)
+            lines += new
         text = "\n".join(lines)
         assert "[train] FAILED m1" in text
         assert 'File "arch.py", line 6, in __init__' in text

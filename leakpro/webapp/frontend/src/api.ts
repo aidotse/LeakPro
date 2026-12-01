@@ -26,10 +26,15 @@ export function clearToken(): void {
  * header on a WebSocket, so the backend takes the token as a query parameter
  * on this one route. Every caller must go through here so an auth change
  * cannot miss a call site again.
+ *
+ * Every socket gets every line of the job's log. `since` (the `log_seq` returned by /train or
+ * /start) starts the stream at that run, so lines of earlier runs (e.g. an old __TRAIN_DONE__)
+ * are not replayed; without it the whole buffered history comes first.
  */
-export function logsSocketUrl(jobId: string): string {
+export function logsSocketUrl(jobId: string, since?: number | null): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${location.host}/jobs/${jobId}/logs?token=${encodeURIComponent(getToken())}`;
+  const from = since != null ? `&since=${since}` : "";
+  return `${scheme}://${location.host}/jobs/${jobId}/logs?token=${encodeURIComponent(getToken())}${from}`;
 }
 
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -164,11 +169,15 @@ export function errorDetail(e: unknown): string {
 // Types (mirrors backend models.py)
 // ---------------------------------------------------------------------------
 
-/** Training and audits wait for a worker; queue_position is 1 for the next one to start. */
+/**
+ * Training and audits wait for a worker; queue_position is 1 for the next one to start.
+ * log_seq is where this run's lines start in the job log (pass it to logsSocketUrl).
+ */
 export interface QueuedResponse {
   ok: boolean;
   status: string;
   queue_position?: number | null;
+  log_seq?: number;
 }
 
 export interface DataMeta {

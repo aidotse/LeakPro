@@ -64,7 +64,8 @@ export default function Step6Run({ jobId, models, onDone, onRestart }: Props) {
     setPosition(res.queue_position ?? null);
     timerRef.current = setInterval(() => setElapsed((e) => e + 1), 1000);
 
-    const ws = new WebSocket(logsSocketUrl(jobId));
+    // Stream from this audit's first line, so lines of earlier runs (training) are not replayed.
+    const ws = new WebSocket(logsSocketUrl(jobId, res.log_seq));
     wsRef.current = ws;
 
     ws.onmessage = (e) => {

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import logging
-import queue
 import shutil
 import threading
 import traceback
@@ -272,9 +270,12 @@ from leakpro.utils.safe_io import load_json, save_json
 from .checker import run_check
 from .dataio import convert_upload, load_dataset
 from . import joblog
+from .joblog import JobLog
+from .security import JOBS_ROOT as SECURITY_JOBS_ROOT
 from .security import (
     ALLOWED_ORIGINS,
     AUDIT_WORKERS,
+    LOG_LINES,
     MAX_QUEUED,
     bearer_from_header,
     client_error,
@@ -312,16 +313,14 @@ from .worker import run_audit_job
 
 _logger = logging.getLogger("leakpro.webapp")
 
-# Overridable so containers can point at a mounted volume (docker-compose
-# mounts leakpro_jobs at /data/jobs); default keeps the repo-local layout.
-JOBS_ROOT = Path(os.environ.get("LEAKPRO_WEBAPP_JOBS_DIR")
-                 or Path(__file__).parents[3] / "webapp_jobs")
+# LEAKPRO_WEBAPP_JOBS_DIR (see security.py, which also keeps the path endpoints out of it).
+JOBS_ROOT = SECURITY_JOBS_ROOT
 JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 
 # In-memory job registry  { job_id: { status, created_at, models, ... } }
 _jobs: dict[str, dict[str, Any]] = {}
-# Per-job log queues
-_log_queues: dict[str, queue.Queue] = {}
+# Per-job live logs, broadcast to every WebSocket on the job (joblog.JobLog)
+_job_logs: dict[str, JobLog] = {}
 
 # Training and audits get separate pools, so queued trainings can never hold the
 # workers an audit needs. One model trains at a time; LEAKPRO_WEBAPP_AUDIT_WORKERS
@@ -473,7 +472,7 @@ def _load_jobs() -> None:
                     model["status"] = "error"
                     model["error"] = "Backend restarted before training finished"
             _jobs[job_id] = state
-            _log_queues[job_id] = queue.Queue()
+            _job_logs[job_id] = JobLog(LOG_LINES)
         except Exception:
             pass  # Skip corrupted state files
 
@@ -578,7 +577,7 @@ async def create_job() -> JobSummary:
         "created_at": datetime.now(tz=timezone.utc).isoformat(),
         "models": [],
     }
-    _log_queues[job_id] = queue.Queue()
+    _job_logs[job_id] = JobLog(LOG_LINES)
     _save_job(job_id)
     return JobSummary(job_id=job_id, status=JobStatus.pending,
                       created_at=_jobs[job_id]["created_at"])
@@ -918,7 +917,7 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
     running = _futures.get(key)
     if running is not None and not running.done():
         raise HTTPException(status_code=409, detail=f"Model {params.name} is already queued or training")
-    log_q = _TrainLog(_log_queues[job_id])
+    log_q = _TrainLog(_job_logs[job_id])
 
     model_entry = {
         "name": params.name,
@@ -1255,19 +1254,22 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
     # Register the model as queued before submitting, so the worker always finds its entry.
     previous_models = job.get("models", [])
     job["models"] = [m for m in previous_models if m["name"] != params.name] + [model_entry]
+    # Every line of this training comes after log_seq: the UI streams from there (?since=).
+    log_seq = _job_logs[job_id].seq
     try:
         position = _submit("train", key, _train)
     except HTTPException:
         job["models"] = previous_models
         raise
     _save_job(job_id)
-    return {"ok": True, "model_name": params.name, "status": "queued", "queue_position": position}
+    return {"ok": True, "model_name": params.name, "status": "queued", "queue_position": position,
+            "log_seq": log_seq}
 
 
 class _TrainLog:
     """A training's log writer: every line goes to the job's log stream, plain lines also to train.log."""
 
-    def __init__(self, q: queue.Queue) -> None:
+    def __init__(self, q: JobLog) -> None:
         self._q = q
         self.file: Any = None  # the open train.log, once the model folder exists
 
@@ -1296,7 +1298,7 @@ async def cancel_training(job_id: str, model_name: str) -> dict:
             model["status"] = "error"
             model["error"] = "cancelled"
     _save_job(job_id)
-    log_q = _log_queues[job_id]
+    log_q = _job_logs[job_id]
     log_q.put(f"[train] Cancelled before it started: {model_name}")
     log_q.put(f"__TRAIN_DONE__{model_name}|cancelled")
     return {"ok": True, "model_name": model_name, "status": "error"}
@@ -1347,7 +1349,9 @@ async def start_audit(job_id: str) -> dict:
     previous = job.get("status", JobStatus.pending)
     job["status"] = JobStatus.queued
     job.pop("error", None)
-    log_q = _log_queues[job_id]
+    log_q = _job_logs[job_id]
+    # Every line of this audit comes after log_seq: the UI streams from there (?since=).
+    log_seq = log_q.seq
     try:
         position = _submit("audit", job_id,
                            lambda: run_audit_job(job_id, _job_dir(job_id), job, log_q, _save_job))
@@ -1355,7 +1359,7 @@ async def start_audit(job_id: str) -> dict:
         job["status"] = previous
         raise
     _save_job(job_id)
-    return {"ok": True, "status": JobStatus.queued.value, "queue_position": position}
+    return {"ok": True, "status": JobStatus.queued.value, "queue_position": position, "log_seq": log_seq}
 
 
 @app.post("/jobs/{job_id}/cancel")
@@ -1371,7 +1375,7 @@ async def cancel_audit(job_id: str) -> dict:
         raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
     job["status"] = JobStatus.pending
     _save_job(job_id)
-    _log_queues[job_id].put("[worker] Audit cancelled before it started")
+    _job_logs[job_id].put("[worker] Audit cancelled before it started")
     return {"ok": True, "status": JobStatus.pending.value}
 
 
@@ -1567,26 +1571,59 @@ async def log_stream(websocket: WebSocket, job_id: str) -> None:
         await websocket.close(code=4004)
         return
     await websocket.accept()
-    log_q = _log_queues[job_id]
-    loop = asyncio.get_event_loop()
+    log = _job_logs[job_id]
+    # Every client keeps its own cursor into the job's log, so several tabs all get every line.
+    # ?since=<log_seq> (returned by /train and /start) skips older history, e.g. control lines of
+    # an earlier run; without it the whole buffered history is replayed first.
+    try:
+        cursor = max(0, int(websocket.query_params.get("since", "0")))
+    except ValueError:
+        cursor = 0
+    disconnected = asyncio.ensure_future(_wait_for_disconnect(websocket))
     last_status: JobStatus | None = None
+
+    async def send_new_lines() -> None:
+        nonlocal cursor
+        lines, cursor, dropped = log.read(cursor)
+        if dropped:
+            await websocket.send_text(f"… {dropped} earlier lines dropped")
+        for line in lines:
+            await websocket.send_text(line)
+
     try:
         while True:
-            try:
-                msg = await loop.run_in_executor(None, lambda: log_q.get(timeout=0.2))
-                await websocket.send_text(msg)
-            except queue.Empty:
-                status = _job_status(_jobs[job_id])
-                if status in (JobStatus.done, JobStatus.failed):
-                    await websocket.send_text(f"__STATUS__{status.value}")
-                    break
-                # queued -> running, or back to pending when a queued audit is cancelled
-                if status != last_status:
-                    await websocket.send_text(f"__STATUS__{status.value}")
-                    last_status = status
-                await asyncio.sleep(0.1)
-    except WebSocketDisconnect:
-        pass
+            await send_new_lines()
+            job = _jobs.get(job_id)
+            if job is None:  # deleted while streaming
+                await websocket.close(code=4004)
+                return
+            status = _job_status(job)
+            if status in (JobStatus.done, JobStatus.failed):
+                await send_new_lines()  # lines written between the read and the status change
+                await websocket.send_text(f"__STATUS__{status.value}")
+                break
+            # queued -> running, or back to pending when a queued audit is cancelled
+            if status != last_status:
+                await websocket.send_text(f"__STATUS__{status.value}")
+                last_status = status
+            # Wake on the next line; the timeout re-checks the status. Never busy-polls the loop.
+            waiter = asyncio.ensure_future(log.wait_async(cursor, timeout=1.0))
+            done, _ = await asyncio.wait({waiter, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                waiter.cancel()
+                return
+    except (WebSocketDisconnect, RuntimeError):
+        pass  # the client went away while we were sending
+    finally:
+        disconnected.cancel()
+
+
+async def _wait_for_disconnect(websocket: WebSocket) -> None:
+    """Return when the client disconnects (the log stream never expects client messages)."""
+    while True:
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
 
 
 # ---------------------------------------------------------------------------

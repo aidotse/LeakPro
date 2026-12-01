@@ -9,6 +9,13 @@ The security boundary is therefore **who may reach those operations**, not the
 operations themselves. Everything in this module exists to keep them reachable
 only by an authenticated local operator, never by a remote or cross-site caller.
 
+Trust model: **one token = one operator = every job.** There are no users and no
+per-job permissions. Whoever holds the token can list, read, modify, run and
+delete every job, including its uploaded code. Do not share the token; run one
+backend per person who needs separation. Isolating jobs (and their uploaded
+code) from each other needs one sandboxed process per job, which is not built
+yet (F-20).
+
 Configuration (all optional, read from the environment at import time):
 
 ``LEAKPRO_WEBAPP_TOKEN``
@@ -19,8 +26,18 @@ Configuration (all optional, read from the environment at import time):
     127.0.0.1 on ports 5173 (Vite dev server) and 8000 (backend-served SPA).
 ``LEAKPRO_WEBAPP_DATA_ROOTS``
     Comma-separated directories the server-side ``*-path`` endpoints may read
-    from. Default: the LeakPro repo root (so the bundled ``examples/``
-    datasets keep working).
+    from. Default: ``<repo>/examples`` (the bundled example datasets and
+    models). The job store, the upload spool and the cache directory are
+    refused even if a data root contains them.
+``LEAKPRO_WEBAPP_JOBS_DIR``
+    Where jobs are stored. Default ``<repo>/webapp_jobs``.
+``LEAKPRO_WEBAPP_CACHE_DIR``
+    Runtime downloads and caches, kept out of the source tree. Default
+    ``<repo>/webapp_cache``.
+``LEAKPRO_WEBAPP_LOG_LINES``
+    Lines of each job's log kept in memory for the live log stream (integer
+    >= 1). Default 5000. A client that falls further behind is told how many
+    lines it missed.
 ``LEAKPRO_WEBAPP_MAX_UPLOAD_MB``
     Per-file upload cap in megabytes. Default 2048.
 ``LEAKPRO_WEBAPP_AUDIT_WORKERS``
@@ -71,7 +88,15 @@ ALLOWED_ORIGINS = _csv_env(
 )
 
 DATA_ROOTS = [Path(p).expanduser().resolve()
-              for p in _csv_env("LEAKPRO_WEBAPP_DATA_ROOTS", (str(_REPO_ROOT),))]
+              for p in _csv_env("LEAKPRO_WEBAPP_DATA_ROOTS", (str(_REPO_ROOT / "examples"),))]
+
+#: Where jobs (uploads, models, results, state.json) are stored. Overridable so
+#: containers can point at a mounted volume (docker-compose mounts /data/jobs).
+JOBS_ROOT = Path(os.environ.get("LEAKPRO_WEBAPP_JOBS_DIR") or _REPO_ROOT / "webapp_jobs")
+#: Temporary files of uploads in progress, on the jobs volume.
+SPOOL_DIR = JOBS_ROOT / ".tmp"
+#: Runtime downloads and caches, kept out of the source tree.
+CACHE_DIR = Path(os.environ.get("LEAKPRO_WEBAPP_CACHE_DIR") or _REPO_ROOT / "webapp_cache")
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("LEAKPRO_WEBAPP_MAX_UPLOAD_MB", "2048")) * 1024 * 1024)
 
@@ -97,6 +122,9 @@ AUDIT_WORKERS = _int_env("LEAKPRO_WEBAPP_AUDIT_WORKERS", 1, minimum=1)
 
 #: Trainings / audits that may wait for a worker; more submissions get 429.
 MAX_QUEUED = _int_env("LEAKPRO_WEBAPP_MAX_QUEUED", 8, minimum=1)
+
+#: Lines of each job's log kept in memory for the live log stream.
+LOG_LINES = _int_env("LEAKPRO_WEBAPP_LOG_LINES", 5000, minimum=1)
 
 #: The only paths served without authentication: the static SPA shell and its
 #: build assets. Everything else requires the bearer token, so a route added
@@ -188,12 +216,31 @@ def safe_suffix(filename: str | None) -> str:
     return suffix if _SAFE_SUFFIX.fullmatch(suffix) else ""
 
 
+def denied_roots() -> list[Path]:
+    """Directories the ``*-path`` endpoints may never read, whatever DATA_ROOTS says.
+
+    The job store holds every job's uploads, models and results: letting one job's
+    ``data-path`` point into it would read another job's data. The upload spool and the
+    cache are server-internal too.
+    """
+    return [p.expanduser().resolve() for p in (JOBS_ROOT, SPOOL_DIR, CACHE_DIR)]
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
 def confine(candidate: str | Path, roots: Iterable[Path] | None = None) -> Path:
-    """Resolve ``candidate`` and require it to sit inside one of ``roots``.
+    """Resolve ``candidate`` and require it to sit inside one of ``roots``, and outside :func:`denied_roots`.
 
     Resolution happens before the check so symlinks and ``..`` cannot escape.
     """
     resolved = Path(candidate).expanduser().resolve()
+    if any(_is_within(resolved, denied) for denied in denied_roots()):
+        raise HTTPException(
+            status_code=400,
+            detail="Path is inside the server's job store or cache, which the path endpoints cannot read.",
+        )
     for root in (roots if roots is not None else DATA_ROOTS):
         try:
             resolved.relative_to(root)
@@ -273,6 +320,10 @@ def startup_banner(host: str | None = None) -> str:
             "  Paste it into the web UI when prompted, or set the variable to pin it.",
         ]
     lines += [
+        "",
+        "  One token = one operator = every job: anyone holding the token can read,",
+        "  modify, run and delete all jobs, including their uploaded code. There is",
+        "  no per-user separation; do not share the token.",
         "",
         "  This backend executes user-supplied Python (arch.py, handler.py) by",
         "  design. Datasets (.npz/.npy/CSV/JSON/Parquet), weights (weights_only)",
