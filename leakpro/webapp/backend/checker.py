@@ -14,8 +14,11 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
+import time
 from pathlib import Path
+from typing import BinaryIO
 
 from .errors import client_error, new_error_id
 from .models import CompatResult
@@ -201,8 +204,14 @@ except Exception as _e:
 CHECK_TIMEOUT_S = 60
 
 # Environment variables never passed to the check subprocess: the webapp's own settings (the token
-# among them) and anything that looks like a credential. Case-insensitive.
-_SECRET_ENV = re.compile(r"^LEAKPRO_WEBAPP_|TOKEN|SECRET|PASSWORD|_KEY$|^AWS_", re.IGNORECASE)
+# among them) and anything that looks like a credential or a URL that may embed one (DATABASE_URL).
+# Case-insensitive. A denylist, so that the CUDA, threading and Python settings torch needs still
+# reach the check; a credential under an unusual name can still get through.
+_SECRET_ENV = re.compile(
+    r"^LEAKPRO_WEBAPP_|^AWS_|^AZURE_|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|API_?KEY|_KEY$|_KEY_ID$"
+    r"|_PAT$|_DSN$|_URL$|CONNECTION_STRING",
+    re.IGNORECASE,
+)
 
 
 def _child_env() -> dict[str, str]:
@@ -219,26 +228,48 @@ def _kill_group(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
-def _communicate(proc: subprocess.Popen) -> tuple[str, str]:
+def _has_exited(proc: subprocess.Popen) -> bool:
+    """True once the subprocess has exited, *without* reaping it where the platform allows.
+
+    While the exited leader is unreaped its pid, which is also the process group id, cannot be
+    reused, so a following :func:`_kill_group` cannot hit an unrelated process group.
+    """
+    if hasattr(os, "waitid"):
+        try:
+            return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        except ChildProcessError:  # already reaped
+            return True
+    return proc.poll() is not None  # pragma: no cover - no waitid (Windows)
+
+
+def _wait_and_kill_group(proc: subprocess.Popen) -> None:
     """Wait for the check, then kill its process group, so no process it started outlives it.
 
-    Raises ``subprocess.TimeoutExpired`` after CHECK_TIMEOUT_S, once the group is killed and reaped.
+    Waits for the check process itself, not for its output pipes to close: output goes to files, so
+    a background process that inherited them cannot hold the check open. Raises
+    ``subprocess.TimeoutExpired`` after CHECK_TIMEOUT_S, once the group is killed and reaped.
     """
+    deadline = time.monotonic() + CHECK_TIMEOUT_S
+    timed_out = False
+    while not _has_exited(proc):
+        if time.monotonic() >= deadline:
+            timed_out = True
+            break
+        time.sleep(0.05)
     try:
-        return proc.communicate(timeout=CHECK_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
+        # Kill before reaping: until proc.wait() the leader's pid (= the group id) stays allocated.
         _kill_group(proc)
-        try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            # A process that left the group (setsid) still holds the pipes: stop waiting for it.
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    stream.close()
-            proc.wait(timeout=5)
-        raise
+        if timed_out:
+            proc.kill()  # in case the check moved itself into another process group
     finally:
-        _kill_group(proc)  # leftovers of a check that finished normally
+        proc.wait()
+    if timed_out:
+        raise subprocess.TimeoutExpired(proc.args, CHECK_TIMEOUT_S)
+
+
+def _read_output(stream: BinaryIO) -> str:
+    stream.seek(0)
+    return stream.read().decode("utf-8", errors="replace")
 
 
 def run_check(
@@ -252,7 +283,8 @@ def run_check(
     The subprocess runs the uploaded ``arch.py``. It is **not a sandbox**: it runs as the same user
     with the same file system and network access. What it does provide: its own process group
     (killed as a whole after CHECK_TIMEOUT_S, and after the check ends, so processes ``arch.py``
-    starts do not linger), and an environment without the webapp's settings or other credentials.
+    starts do not linger, unless they leave the group with ``setsid``), and an environment without
+    the webapp's settings or other credentials.
     """
     job_dir = Path(arch_path).parent
     runner = job_dir / "_leakpro_check_runner.py"
@@ -267,15 +299,19 @@ def run_check(
         str(job_dir),
     ]
     try:
-        proc = subprocess.Popen(  # noqa: S603
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=_child_env(),
-            start_new_session=True,  # own process group, so the whole tree can be killed
-        )
-        stdout, stderr = _communicate(proc)
+        # Output goes to temporary files, not pipes: the check is over when its process exits, even
+        # if a process it started still holds the inherited stdout/stderr.
+        with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+            proc = subprocess.Popen(  # noqa: S603
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=out_file,
+                stderr=err_file,
+                env=_child_env(),
+                start_new_session=True,  # own process group, so the whole tree can be killed
+            )
+            _wait_and_kill_group(proc)
+            stdout, stderr = _read_output(out_file), _read_output(err_file)
         raw = stdout.strip()
         data = json.loads(raw) if raw else None
         if data is None or not data.get("ok") or data.get("sample_error"):

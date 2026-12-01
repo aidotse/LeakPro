@@ -55,14 +55,19 @@ docker compose -f docker-compose.yml -f docker-compose.secret.yml up --build
 `secrets/` is excluded from git and from the image build.
 
 **Plain `docker run`.** Publish the port on loopback: `-p 127.0.0.1:8000:8000`. With
-`-p 8000:8000` Docker listens on every interface of the host.
+`-p 8000:8000` Docker listens on every interface of the host. Also pass `--init` (compose sets
+`init: true`), so processes left behind by a killed compatibility check are reaped instead of
+piling up as zombies.
 
 **What the container hardening does.** The backend runs as the unprivileged user `leakpro` (uid
 10001). The code in `/app` belongs to root and the root filesystem is read-only, so uploaded code
 cannot modify the backend; only the jobs volume (`/data/jobs`), the cache volume (`/data/cache`) and
-`/tmp` are writable. Compose also drops all capabilities, sets `no-new-privileges` and limits
-processes (`pids_limit: 512`) and memory (`LEAKPRO_WEBAPP_MEM_LIMIT`, default `16g`). The image has
-a health check and installs only the production dependencies (`.[mia,webapp]`).
+`/tmp` are writable. Compose also runs an init process as PID 1 (`init: true`), drops all
+capabilities, sets `no-new-privileges` and limits processes and threads (`LEAKPRO_WEBAPP_PIDS_LIMIT`,
+default `4096`) and memory (`LEAKPRO_WEBAPP_MEM_LIMIT`, default `16g`). The process limit counts
+threads: PyTorch starts about one thread per CPU core for every thread that trains or audits, so
+raise it on hosts with many cores if jobs fail with "can't start new thread". The image has a health
+check and installs only the production dependencies (`.[mia,webapp]`).
 
 **What it does not do.** Uploaded `arch.py` / `handler.py` still run inside the backend process,
 so they can read the token and every job, and they have network access. Isolating them needs one
@@ -75,6 +80,10 @@ drops all capabilities, so the one-off container adds back only `CHOWN`):
 ```bash
 docker compose run --rm --user root --cap-add CHOWN --entrypoint chown backend -R 10001:10001 /data/jobs
 ```
+
+The built-in CIFAR-10 dataset (used when a job has no dataset) is now downloaded into the cache
+directory (`<cache dir>/cifar`). A copy that earlier versions downloaded to
+`examples/mia/cifar/data` is still used, read-only, if it is there.
 
 ## Configuration
 
@@ -90,7 +99,7 @@ as the compatibility check) never inherit the token. The image sets `LEAKPRO_WEB
 | `LEAKPRO_WEBAPP_ORIGINS` | `localhost`/`127.0.0.1` on ports 5173 and 8000 | Comma-separated CORS and WebSocket origin allowlist. |
 | `LEAKPRO_WEBAPP_DATA_ROOTS` | `<repo>/examples` | Comma-separated directories the server-side `*-path` endpoints ("path on the server" in the UI) may read from. The jobs directory, the upload spool and the cache directory are always refused, even inside a data root. |
 | `LEAKPRO_WEBAPP_JOBS_DIR` | `<repo>/webapp_jobs` | Where jobs (uploads, models, results) are stored. |
-| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` (`/data/cache` in the image) | Runtime downloads and caches, kept out of the source tree (e.g. the built-in CIFAR-10 dataset, in `cifar/`). |
+| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` (`/data/cache` in the image) | Runtime downloads and caches, kept out of the source tree (e.g. the built-in CIFAR-10 dataset, in `cifar/`, unless a copy already exists in `examples/mia/cifar/data`). |
 | `LEAKPRO_WEBAPP_LOG_LINES` | `5000` | Lines of each job's log kept in memory for the live log view. |
 | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap, enforced while the upload is received (`413`). |
 | `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. |

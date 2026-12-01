@@ -15,6 +15,9 @@ services:
     # can do to the container; it does not isolate jobs from each other (see
     # SECURITY.md).
     read_only: true
+    # A minimal init process as PID 1 reaps processes orphaned by the /check process-group kill;
+    # uvicorn as PID 1 would leave them as zombies that count against pids_limit.
+    init: true
     tmpfs:
       - /tmp:size=2g
     volumes:
@@ -24,7 +27,9 @@ services:
       - ALL
     security_opt:
       - "no-new-privileges:true"
-    pids_limit: 512
+    # The limit counts threads as well as processes. PyTorch/OpenMP start about one thread per CPU
+    # core for each thread that runs torch code, so hosts with many cores need a higher value.
+    pids_limit: ${LEAKPRO_WEBAPP_PIDS_LIMIT:-4096}
     mem_limit: ${LEAKPRO_WEBAPP_MEM_LIMIT:-16g}
     environment:
       - PYTHONUNBUFFERED=1

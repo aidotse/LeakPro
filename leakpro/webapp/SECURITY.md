@@ -24,7 +24,7 @@ in formats that cannot run code (see below). Nothing in the backend uses
 |---|---|---|
 | Bearer token on every `/jobs` route | generated per run, printed at startup | `LEAKPRO_WEBAPP_TOKEN_FILE` (preferred, e.g. a Docker secret) or `LEAKPRO_WEBAPP_TOKEN` |
 | `LEAKPRO_WEBAPP_*` removed from the environment after startup; `/check` subprocess gets no credentials and its whole process group is killed | always | none |
-| Container: non-root user, read-only code and root filesystem, no capabilities, `no-new-privileges`, pid and memory limits | `docker-compose.yml` | `LEAKPRO_WEBAPP_MEM_LIMIT` |
+| Container: non-root user, read-only code and root filesystem, init process, no capabilities, `no-new-privileges`, process/thread and memory limits | `docker-compose.yml` | `LEAKPRO_WEBAPP_PIDS_LIMIT` (default 4096), `LEAKPRO_WEBAPP_MEM_LIMIT` |
 | CORS + WebSocket origin allowlist | `localhost:5173`, `localhost:8000` | `LEAKPRO_WEBAPP_ORIGINS` |
 | Server-side path endpoints confined | `<repo>/examples`; the job store, upload spool and cache are always refused | `LEAKPRO_WEBAPP_DATA_ROOTS` |
 | Upload size cap, enforced while the body is received (after authentication) | 2048 MB | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` |
@@ -97,16 +97,20 @@ listens on every interface of the host.
 ### What the container hardening covers, and what it does not
 
 The image runs the backend as an unprivileged user (uid 10001) with the code in
-`/app` root-owned; compose makes the root filesystem read-only, drops all
-capabilities, sets `no-new-privileges` and limits processes and memory. Only
+`/app` root-owned; compose makes the root filesystem read-only, runs an init
+process that reaps orphaned processes, drops all capabilities, sets
+`no-new-privileges` and limits processes (threads included) and memory. Only
 `/data/jobs`, `/data/cache` and `/tmp` are writable. So code uploaded for an
 audit cannot rewrite the backend, persist in the image, or use root inside the
 container.
 
 It still runs **inside the backend process**, with network access: it can read
 the token (`security.API_TOKEN`) and every job. The `/check` endpoint runs
-`arch.py` in a separate process without the token in its environment and kills
-the whole process group after 60 s, but that is not a sandbox either.
+`arch.py` in a separate process without the token or other credential-like
+variables (names containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`,
+`API_KEY`, ending in `_KEY`, `_PAT`, `_URL`, ...) in its environment and kills
+the whole process group after 60 s, but that is not a sandbox either: the filter
+is a denylist, and a secret under an unusual name still gets through.
 `LEAKPRO_WEBAPP_*` variables are removed from the environment at startup, but
 `/proc/<pid>/environ` keeps the values the process started with, so prefer the
 token file. Real isolation needs one sandboxed, network-less process per job

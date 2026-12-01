@@ -29,8 +29,6 @@ Configuration (all optional, read from the environment at import time):
     server log. Prefer the token file: environment variables show up in
     ``docker inspect`` and process listings.
 
-All ``LEAKPRO_WEBAPP_*`` variables are removed from the process environment
-once they have been read, so subprocesses never inherit the token.
 ``LEAKPRO_WEBAPP_ORIGINS``
     Comma-separated CORS/WebSocket origin allowlist. Default: localhost and
     127.0.0.1 on ports 5173 (Vite dev server) and 8000 (backend-served SPA).
@@ -70,6 +68,9 @@ once they have been read, so subprocesses never inherit the token.
     Trainings, and separately audits, that may wait for a worker (integer
     >= 1). Default 8. Further ``/train`` or ``/start`` calls get 429. A
     waiting job can be cancelled; a running one cannot (F-20).
+
+All ``LEAKPRO_WEBAPP_*`` variables are removed from the process environment
+once they have been read, so subprocesses never inherit the token.
 """
 
 from __future__ import annotations
