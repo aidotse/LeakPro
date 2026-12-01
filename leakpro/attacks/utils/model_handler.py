@@ -6,9 +6,8 @@
 
 import os
 
-import joblib
 import numpy as np
-from torch import load
+from pydantic import BaseModel
 from torch.nn import Module
 
 from leakpro.input_handler.mia_handler import MIAHandler, _fix_bn_inplace
@@ -22,6 +21,7 @@ from leakpro.signals.signal import ModelLogits
 from leakpro.signals.signal_extractor import PytorchModel
 from leakpro.utils.import_helper import Any, Self, Tuple, Union
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import load_json, load_state_dict
 from leakpro.utils.save_load import hash_indices, hash_model
 
 
@@ -273,8 +273,7 @@ class ModelHandler():
 
         # Then load the weights and insert them into the model
         try:
-            with open(model_path, "rb") as f:
-                state_dict = load(f)
+            state_dict = load_state_dict(model_path)
             try:
                 model.load_state_dict(state_dict)
             except RuntimeError:
@@ -286,21 +285,21 @@ class ModelHandler():
         except FileNotFoundError as e:
             raise ValueError(f"Model file not found at {model_path}") from e
 
-    def _load_metadata(self:Self, metadata_path:str) -> dict:
-        """Load metadata from a saved state.
+    def _load_metadata(self:Self, metadata_path:str, schema: type[BaseModel]) -> BaseModel:
+        """Load JSON metadata from a saved state.
 
         Args:
         ----
-            metadata_path (str): The path to the saved metadata.
+            metadata_path (str): The path to the saved metadata (``.json``).
+            schema (type[BaseModel]): The pydantic schema the metadata is validated against.
 
         Returns:
         -------
-            dict: The loaded metadata.
+            BaseModel: The loaded metadata.
 
         """
 
         try:
-            with open(metadata_path, "rb") as f:
-                return joblib.load(f)
+            return load_json(metadata_path, schema)
         except FileNotFoundError as e:
             raise FileNotFoundError(f"Metadata at {metadata_path} not found") from e

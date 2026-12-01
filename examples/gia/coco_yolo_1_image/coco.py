@@ -3,6 +3,7 @@ from torch import Tensor, as_tensor
 from torch.utils.data import DataLoader, Subset
 import yaml
 from leakpro.fl_utils.data_utils import get_meanstd
+from leakpro.utils.safe_io import load_arrays, save_arrays
 from random import sample
 import numpy as np
 import random
@@ -230,10 +231,30 @@ class Dataset(data.Dataset):
                 return torch.stack(samples, dim=0), torch.tensor(targets, dtype=torch.long)
 
     @staticmethod
+    def save_label_cache(path, cache):
+        """Write the {filename: [label (n, 5) float32, (w, h)]} cache as plain arrays in an .npz (no pickle)."""
+        filenames = list(cache.keys())
+        labels = [np.asarray(cache[f][0], dtype=np.float32).reshape(-1, 5) for f in filenames]
+        save_arrays(path,
+                    filenames=np.array(filenames, dtype=str),
+                    labels=np.concatenate(labels) if labels else np.zeros((0, 5), dtype=np.float32),
+                    offsets=np.cumsum([0] + [len(label) for label in labels]).astype(np.int64),
+                    shapes=np.array([cache[f][1] for f in filenames], dtype=np.int64).reshape(-1, 2))
+
+    @staticmethod
+    def load_label_cache(path):
+        """Inverse of :meth:`save_label_cache`."""
+        arrays = load_arrays(path)
+        offsets = arrays["offsets"]
+        return {str(f): [arrays["labels"][offsets[i]:offsets[i + 1]], tuple(int(s) for s in arrays["shapes"][i])]
+                for i, f in enumerate(arrays["filenames"])}
+
+    @staticmethod
     def load_label(filenames):
-        path = f'{os.path.dirname(filenames[0])}.cache'
-        #if os.path.exists(path):
-         #   return torch.load(path)
+        path = f'{os.path.dirname(filenames[0])}.cache.npz'
+        # Reading the cache back is disabled (labels are re-verified on every run). To enable it:
+        # if os.path.exists(path):
+        #     return Dataset.load_label_cache(path)
         x = {}
         for filename in filenames:
             try:
@@ -267,7 +288,7 @@ class Dataset(data.Dataset):
                     x[filename] = [label, shape]
             except FileNotFoundError:
                 pass
-        torch.save(x, path)
+        Dataset.save_label_cache(path, x)
         return x
 
 def wh2xy(x, w=640, h=640, pad_w=0, pad_h=0):

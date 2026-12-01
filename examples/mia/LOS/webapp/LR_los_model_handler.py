@@ -6,8 +6,8 @@ Supports both standard training and DP-SGD (pass dpsgd_metadata_path to activate
 
 Loss: BCEWithLogitsLoss (model outputs raw logits, no sigmoid in forward).
 """
+import json
 import os
-import pickle
 
 import torch
 from torch import no_grad, optim
@@ -123,8 +123,9 @@ def _train_dpsgd(dataloader, model, optimizer, epochs,
 
     if not os.path.exists(dpsgd_metadata_path):
         raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_metadata_path}")
-    with open(dpsgd_metadata_path, "rb") as f:
-        cfg = pickle.load(f)
+    # The DP-SGD config is a plain JSON file (dpsgd_config.json).
+    with open(dpsgd_metadata_path, encoding="utf-8") as f:
+        cfg = json.load(f)
 
     sample_rate = 1 / len(dataloader)
     noise_multiplier = get_noise_multiplier(

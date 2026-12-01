@@ -5,11 +5,10 @@
 """Module for handling shadow models."""
 
 import copy
-import pickle
 
 import numpy as np
 import torch.nn.functional as F  # noqa: N812
-from torch import cat, save, sigmoid
+from torch import cat, sigmoid
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, KLDivLoss, Module
 from tqdm import tqdm
 
@@ -19,6 +18,7 @@ from leakpro.schemas import DistillationModelTrainingSchema
 from leakpro.utils.device import get_device, mark_step
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import save_json, save_state_dict
 
 
 def singleton(cls):  # noqa: ANN001, ANN201
@@ -159,9 +159,8 @@ class DistillationModelHandler(ModelHandler):
                 epoch_loss += loss.item()
 
             logger.info(f"Epoch {d+1}/{num_trajectory_epochs} | Loss: {epoch_loss}")
-            with open(f"{self.storage_path}/{model_pair_name}_{d}.pkl", "wb") as f:
-                save(student_model.state_dict(), f)
-                logger.info(f"Saved distillation model for epoch {d} to {self.storage_path}")
+            save_state_dict(student_model.state_dict(), f"{self.storage_path}/{model_pair_name}_{d}.pt")
+            logger.info(f"Saved distillation model for epoch {d} to {self.storage_path}")
             distillation_checkpoints.append(copy.deepcopy(student_model))
 
             logger.info("Storing metadata for distillation model")
@@ -176,8 +175,7 @@ class DistillationModelHandler(ModelHandler):
 
             validated_meta_data = DistillationModelTrainingSchema(**meta_data)
 
-            with open(f"{self.storage_path}/{model_pair_name}_metadata_{d}.pkl", "wb") as f:
-                pickle.dump(validated_meta_data, f)
+            save_json(validated_meta_data, f"{self.storage_path}/{model_pair_name}_metadata_{d}.json")
 
             logger.info(f"Metadata for distillation model stored in {self.storage_path}")
 

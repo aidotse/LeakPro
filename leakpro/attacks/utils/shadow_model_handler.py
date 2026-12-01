@@ -5,12 +5,11 @@
 """Module for handling shadow models."""
 
 import os
-import pickle
 import re
 
 import numpy as np
 import torch
-from torch import Tensor, jit, save
+from torch import Tensor, jit
 from torch.nn import Module
 
 from leakpro.attacks.utils.model_handler import ModelHandler
@@ -20,6 +19,7 @@ from leakpro.signals.signal_extractor import PytorchModel
 from leakpro.utils.device import get_device
 from leakpro.utils.import_helper import Any, Dict, List, Self, Tuple, Union
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import save_json, save_state_dict
 from leakpro.utils.save_load import unwrapped_state_dict
 
 
@@ -89,8 +89,11 @@ class ShadowModelHandler(ModelHandler):
         """
         if isinstance(value, dict):
             return tuple((key, self._freeze_value(val)) for key, val in sorted(value.items()))
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
             return tuple(self._freeze_value(item) for item in value)
+        if isinstance(value, Tensor):
+            # Tensors compare elementwise; freeze them to a value that compares as a whole.
+            return ("tensor", str(value.dtype), tuple(value.shape), self._freeze_value(value.detach().cpu().tolist()))
         return value
 
     def _current_training_signature(self:Self, data_size:int) -> tuple:
@@ -168,7 +171,7 @@ class ShadowModelHandler(ModelHandler):
 
         """
         entries = os.listdir(self.storage_path)
-        pattern = re.compile(rf"^{self.metadata_storage_name}_\d+\.pkl$")
+        pattern = re.compile(rf"^{self.metadata_storage_name}_\d+\.json$")
         files = [f for f in entries if pattern.match(f)]
         all_indices = [int(re.search(r"\d+", f).group()) for f in files]
 
@@ -407,9 +410,8 @@ class ShadowModelHandler(ModelHandler):
             logger.info(f"Training shadow model {indx} complete")
             cleaned_state_dict = unwrapped_state_dict(shadow_model)
 
-            with open(f"{self.storage_path}/{self.model_storage_name}_{indx}.pkl", "wb") as f:
-                save(cleaned_state_dict, f)
-                logger.info(f"Saved shadow model {indx} to {self.storage_path}")
+            save_state_dict(cleaned_state_dict, f"{self.storage_path}/{self.model_storage_name}_{indx}.pt")
+            logger.info(f"Saved shadow model {indx} to {self.storage_path}")
 
             logger.info(f"Storing metadata for shadow model {indx}")
             meta_data = ShadowModelTrainingSchema(
@@ -432,8 +434,7 @@ class ShadowModelHandler(ModelHandler):
 
             ShadowModelHandler().cache_logits(PytorchModel(shadow_model, criterion), name=f"sm_{indx}_{self.population_hash}")
 
-            with open(f"{self.storage_path}/{self.metadata_storage_name}_{indx}.pkl", "wb") as f:
-                pickle.dump(meta_data, f)
+            save_json(meta_data, f"{self.storage_path}/{self.metadata_storage_name}_{indx}.json")
 
             meta_dic = meta_data.model_dump()
             filtered_meta_data = {
@@ -463,7 +464,7 @@ class ShadowModelHandler(ModelHandler):
         if index >= len(os.listdir(self.storage_path)):
             raise ValueError("Index out of range")
 
-        model_path = f"{self.storage_path}/{self.model_storage_name}_{index}.pkl"
+        model_path = f"{self.storage_path}/{self.model_storage_name}_{index}.pt"
         shadow_model, criterion = self._load_model(model_path)
         return PytorchModel(shadow_model, criterion)
 
@@ -494,8 +495,8 @@ class ShadowModelHandler(ModelHandler):
             raise ValueError("Index cannot be negative")
         if index >= len(os.listdir(self.storage_path)):
             raise ValueError("Index out of range")
-        metadata_path = f"{self.storage_path}/{self.metadata_storage_name}_{index}.pkl"
-        return self._load_metadata(metadata_path)
+        metadata_path = f"{self.storage_path}/{self.metadata_storage_name}_{index}.json"
+        return self._load_metadata(metadata_path, ShadowModelTrainingSchema)
 
     def get_shadow_model_metadata(self:Self, model_indices:list[int]) -> list:
         """Load the the shadow model metadata."""

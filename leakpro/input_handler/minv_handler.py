@@ -5,10 +5,9 @@
 """Parent class for user inputs."""
 
 import inspect
+from pathlib import Path
 
-import joblib
 import torch
-from pydantic import BaseModel
 from torch import nn
 from torch.utils.data import DataLoader
 
@@ -16,6 +15,17 @@ from leakpro.input_handler.user_imports import get_class_from_module, import_mod
 from leakpro.schemas import LossConfig, MIAMetaDataSchema
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import (
+    PopulationDataset,
+    check_legacy_sibling,
+    load_json,
+    load_population,
+    load_state_dict,
+)
+
+#: Files read from a model folder (``target.target_folder`` or an evaluation-model folder).
+MODEL_WEIGHTS_FILE = "target_model.pt"
+MODEL_METADATA_FILE = "model_metadata.json"
 
 
 class MINVHandler:
@@ -30,25 +40,23 @@ class MINVHandler:
         self._load_private_data()
         self._load_criterion()
 
+    @staticmethod
+    def _load_dataset(path: str, role: str) -> PopulationDataset:
+        """Load a population ``.npz`` (see :mod:`leakpro.utils.safe_io`) as a tensor dataset."""
+        try:
+            dataset = PopulationDataset.from_population(load_population(path))
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"Could not find the {role} data at {path}") from e
+        logger.info(f"Loaded {role} data from {path}")
+        return dataset
+
     def _load_public_data(self) -> None:
         """Load the public dataset."""
-        public_data_path = self.configs.target.public_data_path
-        try:
-            with open(public_data_path, "rb") as f:
-                self.public_dataset = joblib.load(f)
-            logger.info(f"Loaded public data from {public_data_path}")
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the public data at {public_data_path}") from e
+        self.public_dataset = self._load_dataset(self.configs.target.public_data_path, "public")
 
     def _load_private_data(self) -> None:
         """Load the private dataset."""
-        private_data_path = self.configs.target.data_path
-        try:
-            with open(private_data_path, "rb") as f:
-                self.private_dataset = joblib.load(f)
-            logger.info(f"Loaded private data from {private_data_path}")
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the private data at {private_data_path}") from e
+        self.private_dataset = self._load_dataset(self.configs.target.data_path, "private")
 
     def _load_model_class(self:Self) -> None:
         """Get the model class blueprint from the target module."""
@@ -68,43 +76,44 @@ class MINVHandler:
             raise ValueError(f"Failed to create the target model blueprint from {model_class} in {module_path}") from e
 
 
-    def _load_target_metadata(self:Self) -> None:
-        """Get the target model metadata from the trained model metadata file."""
-        target_model_metadata_path = self.configs.target.target_folder
-        if target_model_metadata_path is None:
-            raise ValueError("Trained model metadata path not found in configs.")
+    @staticmethod
+    def _load_metadata(model_folder: str, role: str) -> MIAMetaDataSchema:
+        metadata_path = Path(model_folder) / MODEL_METADATA_FILE
+        check_legacy_sibling(metadata_path, "model_metadata.pkl")
         try:
-            self.target_model_metadata_path = f"{target_model_metadata_path}/model_metadata.pkl"
-            with open(self.target_model_metadata_path, "rb") as f:
-                target_model_metadata = joblib.load(f)
-
-                # check if the metadata is a schema or a dict, initate a schema
-                if not isinstance(target_model_metadata, BaseModel):
-                    self.target_model_metadata = MIAMetaDataSchema(**target_model_metadata)
-                else:
-                    self.target_model_metadata = target_model_metadata
-
-                self.train_indices = self.target_model_metadata.train_indices
-                self.test_indices = self.target_model_metadata.test_indices
-
-            logger.info(f"Loaded target model metadata from {self.target_model_metadata_path}")
+            return load_json(metadata_path, MIAMetaDataSchema)
         except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the target model metadata at {self.target_model_metadata_path}") from e
+            raise FileNotFoundError(f"Could not find the {role} model metadata at {metadata_path}") from e
+
+    @staticmethod
+    def _load_weights(model: nn.Module, model_folder: str, role: str) -> None:
+        model_path = Path(model_folder) / MODEL_WEIGHTS_FILE
+        check_legacy_sibling(model_path, "target_model.pkl")
+        try:
+            model.load_state_dict(load_state_dict(model_path))
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"Could not find the trained {role} model at {model_path}") from e
+
+    def _load_target_metadata(self:Self) -> None:
+        """Get the target model metadata from ``model_metadata.json``."""
+        target_folder = self.configs.target.target_folder
+        if target_folder is None:
+            raise ValueError("Trained model metadata path not found in configs.")
+        self.target_model_metadata_path = str(Path(target_folder) / MODEL_METADATA_FILE)
+        self.target_model_metadata = self._load_metadata(target_folder, "target")
+        self.train_indices = self.target_model_metadata.train_indices
+        self.test_indices = self.target_model_metadata.test_indices
+        logger.info(f"Loaded target model metadata from {self.target_model_metadata_path}")
 
     def _load_trained_target_model(self:Self) -> None:
-        """Get the trained target model."""
+        """Get the trained target model from ``target_model.pt``."""
         model_path = self.configs.target.target_folder
         if model_path is None:
             raise ValueError("Trained model path not found in configs.")
-        self.model_path = f"{model_path}/target_model.pkl"
-        init_params = self.target_model_metadata.init_params
-        try:
-            with open(self.model_path, "rb") as f:
-                self.target_model = self.target_model_blueprint(**init_params)
-                self.target_model.load_state_dict(self._safe_torch_load(f))
-            logger.info(f"Loaded target model from {model_path}")
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the trained target model at {model_path}") from e
+        self.model_path = str(Path(model_path) / MODEL_WEIGHTS_FILE)
+        self.target_model = self.target_model_blueprint(**self.target_model_metadata.init_params)
+        self._load_weights(self.target_model, model_path, "target")
+        logger.info(f"Loaded target model from {model_path}")
 
     def load_model_from_config(
         self: Self,
@@ -128,23 +137,9 @@ class MINVHandler:
         except Exception as e:
             raise ValueError(f"Failed to create the {role} model blueprint from {model_class} in {module_path}") from e
 
-        metadata_path = f"{model_folder}/model_metadata.pkl"
-        try:
-            with open(metadata_path, "rb") as f:
-                model_metadata = joblib.load(f)
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the {role} model metadata at {metadata_path}") from e
-
-        if not isinstance(model_metadata, BaseModel):
-            model_metadata = MIAMetaDataSchema(**model_metadata)
-
-        model_path = f"{model_folder}/target_model.pkl"
-        try:
-            with open(model_path, "rb") as f:
-                model = model_blueprint(**model_metadata.init_params)
-                model.load_state_dict(self._safe_torch_load(f))
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the trained {role} model at {model_path}") from e
+        model_metadata = self._load_metadata(model_folder, role)
+        model = model_blueprint(**model_metadata.init_params)
+        self._load_weights(model, model_folder, role)
 
         logger.info(f"Loaded {role} model from {model_folder}")
         return model
@@ -198,11 +193,3 @@ class MINVHandler:
     def get_criterion(self:Self) -> nn.modules.loss._Loss:
         """Get the criterion for the target model."""
         return self._criterion
-
-    @staticmethod
-    def _safe_torch_load(path_or_buffer: object) -> dict:
-        """Load torch state dicts across torch versions with safe defaults."""
-        try:
-            return torch.load(path_or_buffer, map_location="cpu", weights_only=True)
-        except TypeError:
-            return torch.load(path_or_buffer, map_location="cpu")

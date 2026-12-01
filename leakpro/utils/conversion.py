@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, RandomSampler
 
 from leakpro.schemas import DataLoaderConfig, LossConfig, OptimizerConfig
 from leakpro.utils.import_helper import Union
+from leakpro.utils.logger import logger
 
 
 def _filter_metadata_to_use_init_params(cls_name:Union[Optimizer, Module], metadata_params: dict) -> dict:
@@ -40,7 +41,11 @@ def optimizer_to_config(optimizer: Optimizer) -> OptimizerConfig:
     return OptimizerConfig(name=optimizer_name, params=params)
 
 def dataloader_to_config(dataloader: DataLoader) -> DataLoaderConfig:
-    """Convert a PyTorch DataLoader to a DataLoaderConfig instance, excluding dataset and batch_sampler."""
+    """Convert a PyTorch DataLoader to a DataLoaderConfig, excluding the dataset and samplers.
+
+    Runtime-only arguments (generator, worker_init_fn, ...) are dropped by ``DataLoaderConfig``; a custom
+    ``collate_fn`` is recorded by name and must be available at audit time (see ``DataLoaderConfig.collate_fn``).
+    """
 
     # Exclude 'dataset' and 'batch_sampler' from stored parameters
     exclude_keys = {"dataset", "sampler", "batch_sampler"}
@@ -49,7 +54,12 @@ def dataloader_to_config(dataloader: DataLoader) -> DataLoaderConfig:
     params = {name: getattr(dataloader, name) for name in param_names if hasattr(dataloader, name)}
     params["shuffle"] = isinstance(dataloader.sampler, RandomSampler) # this is stored in sampler so must be handled separately
 
-    return DataLoaderConfig(params=params)
+    config = DataLoaderConfig(params=params)
+    if config.collate_fn is not None:
+        logger.info(f"Recorded custom collate_fn '{config.collate_fn}' by name. At audit time LeakPro uses your "
+                    "input handler's collate_fn, or finds this function by name in your handler, dataset or "
+                    "model module.")
+    return config
 
 
 

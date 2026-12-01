@@ -8,15 +8,15 @@ for image classification.
 """
 
 import os
-import pickle
 
-from torch import nn, no_grad, optim, save
+from torch import nn, no_grad, optim
 
 from leakpro.utils.device import get_device, mark_step
 from torchvision.models import resnet18, resnet50, resnet152
 from torchvision.models import ResNet18_Weights, ResNet50_Weights, ResNet152_Weights
 from tqdm import tqdm
 
+from leakpro import LeakPro
 from leakpro.schemas import MIAMetaDataSchema, EvalOutput
 from leakpro.utils.conversion import loss_to_config, optimizer_to_config, dataloader_to_config
 
@@ -144,8 +144,7 @@ def create_trained_model_and_metadata(model, train_loader, test_loader, train_co
     model.to("cpu")
 
     os.makedirs(train_config["run"]["log_dir"], exist_ok=True)
-    with open(os.path.join(train_config["run"]["log_dir"], "target_model.pkl"), "wb") as f:
-        save(model.state_dict(), f)
+    LeakPro.save_target_model(model, train_config["run"]["log_dir"])  # <log_dir>/target_model.pt (state dict)
 
     # Create metadata and store it
     init_params = dict(model.init_params)
@@ -176,7 +175,6 @@ def create_trained_model_and_metadata(model, train_loader, test_loader, train_co
         dataset=str(train_config.get("data", {}).get("dataset", "celebA"))
     )
 
-    with open(os.path.join(train_config["run"]["log_dir"], "model_metadata.pkl"), "wb") as f:
-        pickle.dump(meta_data, f)
+    LeakPro.save_mia_metadata(meta_data, train_config["run"]["log_dir"])  # <log_dir>/model_metadata.json
 
     return train_accuracies, train_losses, test_accuracies, test_losses

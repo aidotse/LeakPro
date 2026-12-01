@@ -6,16 +6,14 @@
 # This code is inspired by the following repository:
 # https://github.com/ndb796/CelebA-HQ-Face-Identity-and-Attributes-Recognition-PyTorch/blob/main/Facial_Identity_Classification_Test_with_CelebA_HQ.ipynb
 
-import os
-import pickle
-
-from torch import nn, no_grad, optim, save
+from torch import nn, no_grad, optim
 
 from leakpro.utils.device import get_device, mark_step
 from torchvision.models import ResNet18_Weights, resnet18
 from tqdm import tqdm
 
-from leakpro.schemas import MIAMetaDataSchema, OptimizerConfig, LossConfig
+from leakpro import LeakPro
+from leakpro.schemas import EvalOutput, TrainingOutput
 
 
 class ResNet18(nn.Module):
@@ -95,43 +93,21 @@ def create_trained_model_and_metadata(model,
     # Move the model back to the CPU
     model.to("cpu")
 
-    os.makedirs(train_config["run"]["log_dir"], exist_ok=True)
-    with open( train_config["run"]["log_dir"]+"/target_model.pkl", "wb") as f:
-        save(model.state_dict(), f)
+    log_dir = train_config["run"]["log_dir"]
+    # Weights as a state dict (<log_dir>/target_model.pt), metadata as JSON (<log_dir>/model_metadata.json).
+    LeakPro.save_target_model(model, log_dir)
 
-    # Create metadata and store it
-    init_params = {}
-    for key, value in model.init_params.items():
-        init_params[key] = value
-    
-    optimizer_data = {
-        "name": optimizer.__class__.__name__.lower(),
-        "lr": optimizer.param_groups[0].get("lr", 0),
-        "weight_decay": optimizer.param_groups[0].get("weight_decay", 0),
-        "momentum": optimizer.param_groups[0].get("momentum", 0),
-        "dampening": optimizer.param_groups[0].get("dampening", 0),
-        "nesterov": optimizer.param_groups[0].get("nesterov", False)
-    }
-    
-    loss_data = {"name": criterion.__class__.__name__.lower()}
-    
-    meta_data = MIAMetaDataSchema(
-            train_indices=train_loader.dataset.indices,
-            test_indices=test_loader.dataset.indices,
-            num_train=len(train_loader.dataset.indices),
-            init_params=init_params,
-            optimizer=OptimizerConfig(**optimizer_data),
-            criterion=LossConfig(**loss_data),
-            batch_size=train_loader.batch_size,
-            epochs=epochs,
-            train_acc=train_acc,
-            test_acc=test_acc,
-            train_loss=train_loss,
-            test_loss=test_loss,
-            dataset="mimiciii"
-        )
-
-    with open("target/model_metadata.pkl", "wb") as f:
-        pickle.dump(meta_data, f)
+    meta_data = LeakPro.make_mia_metadata(
+        train_result=TrainingOutput(model=model, metrics=EvalOutput(accuracy=train_acc, loss=train_loss)),
+        optimizer=optimizer,
+        loss_fn=criterion,
+        dataloader=train_loader,
+        test_result=EvalOutput(accuracy=test_acc, loss=test_loss),
+        epochs=epochs,
+        train_indices=train_loader.dataset.indices,
+        test_indices=test_loader.dataset.indices,
+        dataset_name=train_config["data"]["dataset"],
+    )
+    LeakPro.save_mia_metadata(meta_data, log_dir)
 
     return train_accuracies, train_losses, test_accuracies, test_losses

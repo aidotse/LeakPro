@@ -187,6 +187,8 @@ export interface MetaValidationResult {
   ok: boolean;
   present_fields: string[];
   missing_fields: string[];
+  // Fields that are present but fail validation (e.g. train_result.accuracy > 1), or unknown extra keys.
+  invalid_fields?: string[];
   error?: string;
 }
 

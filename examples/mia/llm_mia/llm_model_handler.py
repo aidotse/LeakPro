@@ -23,6 +23,7 @@ from tqdm import tqdm
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
 from leakpro.schemas import EvalOutput, TrainingOutput
 from leakpro.utils.device import get_device, mark_step
+from leakpro.utils.safe_io import save_state_dict
 
 
 def _unpack(batch: tuple) -> tuple:
@@ -115,8 +116,9 @@ class LLMModelHandler(AbstractInputHandler, role="model"):
                 epoch`) and print/record it in `history`. `None` (default) evaluates only once, at
                 the very end via a separate `self.eval(...)` call -- unchanged from before.
             checkpoint_dir: If given, save the model after every epoch to
-                `<checkpoint_dir>/checkpoint-<global_step>/model.pkl` (`save_strategy: epoch`),
-                pruning down to `save_total_limit` afterwards.
+                `<checkpoint_dir>/checkpoint-<global_step>/model.pt` (`save_strategy: epoch`),
+                pruning down to `save_total_limit` afterwards. The file is a state dict; read it
+                back with `leakpro.utils.safe_io.load_state_dict` (`torch.load(weights_only=True)`).
             save_total_limit: How many of the newest checkpoints under `checkpoint_dir` to keep.
             load_best_checkpoint_at_end: If True, restore the epoch with the lowest `eval_dataloader`
                 loss into `model` before returning, instead of leaving whatever the last epoch
@@ -202,7 +204,7 @@ class LLMModelHandler(AbstractInputHandler, role="model"):
                 ckpt_dir = Path(checkpoint_dir)
                 ckpt_path = ckpt_dir / f"checkpoint-{global_step}"
                 ckpt_path.mkdir(parents=True, exist_ok=True)
-                torch.save({k: v.cpu() for k, v in model.state_dict().items()}, ckpt_path / "model.pkl")
+                save_state_dict(model.state_dict(), ckpt_path / "model.pt")  # CPU tensors, weights_only-loadable
                 _prune_old_checkpoints(ckpt_dir, save_total_limit)
 
         if load_best_checkpoint_at_end and best_state_dict is not None and best_epoch != epochs:

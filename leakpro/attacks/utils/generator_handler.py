@@ -13,6 +13,7 @@ from leakpro.input_handler.user_imports import get_class_from_module, import_mod
 from leakpro.utils.device import get_device
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import load_state_dict
 
 
 class GeneratorHandler():
@@ -47,7 +48,7 @@ class GeneratorHandler():
         logger.info("Getting generator model with init params: %s", self.gen_init_params)
         self.generator = self.generator_blueprint(**self.gen_init_params)
         if self.generator_checkpoint and os.path.exists(self.generator_checkpoint):
-            self.generator.load_state_dict(torch.load(self.generator_checkpoint))
+            self.generator.load_state_dict(load_state_dict(self.generator_checkpoint))
             logger.info(f"Loaded generator model from {self.generator_checkpoint}")
             self.trained_bool = True
         return self.generator

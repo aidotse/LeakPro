@@ -9,8 +9,8 @@ Mirrors ``examples/mia/cifar/cifar_model_handler_dpsgd.py``. DP is gated on the 
 records ``dpsgd=True``), shadows are trained privately too, so the LiRA/RMIA likelihood-ratio
 calibration is computed against DP-trained shadows rather than non-private ones.
 
-The privacy budget is read from a pickled config dict (``dpsgd_dic.pkl``) resolved from
-``target.dpsgd_path`` (or ``target.target_folder/dpsgd_dic.pkl``). The required noise multiplier
+The privacy budget is read from a JSON config dict (``dpsgd_config.json``) resolved from
+``target.dpsgd_path`` (or ``target.target_folder/dpsgd_config.json``). The required noise multiplier
 is computed with Opacus' accountant to hit ``target_epsilon`` at ``target_delta`` for the given
 sample rate and epoch count.
 
@@ -20,8 +20,8 @@ Usage:
     leakpro = LeakPro(GddDataHandler, "audit_dpsgd.yaml", model_handler=GddModelHandlerDPsgd)
 """
 
+import json
 import os
-import pickle
 from pathlib import Path
 
 import torch
@@ -46,7 +46,7 @@ def _resolve_dpsgd_metadata_path(configs, explicit_path: str | None = None) -> s
     """Resolve the DP-SGD metadata path from argument or target config.
 
     Resolution order: explicit argument, then ``target.dpsgd_path``, then
-    ``target.target_folder/dpsgd_dic.pkl``.
+    ``target.target_folder/dpsgd_config.json``.
     """
     if explicit_path:
         return explicit_path
@@ -58,11 +58,11 @@ def _resolve_dpsgd_metadata_path(configs, explicit_path: str | None = None) -> s
             return target_path
         target_folder = getattr(target_cfg, "target_folder", None)
         if target_folder:
-            return str(Path(target_folder) / "dpsgd_dic.pkl")
+            return str(Path(target_folder) / "dpsgd_config.json")
 
     raise FileNotFoundError(
         "DP-SGD is enabled but no DP-SGD metadata path could be resolved. Set `target.dpsgd_path` "
-        "in audit_dpsgd.yaml, or place `dpsgd_dic.pkl` inside `target.target_folder`."
+        "in audit_dpsgd.yaml, or place `dpsgd_config.json` inside `target.target_folder`."
     )
 
 
@@ -196,8 +196,8 @@ def _setup_dpsgd(model, optimizer, dataloader, dpsgd_path, epochs):
     sample_rate = 1 / len(dataloader)  # already incorporates batch size
     if not os.path.exists(dpsgd_path):
         raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_path}")
-    with open(dpsgd_path, "rb") as f:
-        cfg = pickle.load(f)
+    with open(dpsgd_path, encoding="utf-8") as f:
+        cfg = json.load(f)
     logger.info(f"DP-SGD config loaded from {dpsgd_path}: {cfg}")
 
     # The noise multiplier is calibrated to cfg["epochs"], but the training loop runs `epochs`
@@ -207,7 +207,7 @@ def _setup_dpsgd(model, optimizer, dataloader, dpsgd_path, epochs):
         raise ValueError(
             f"DP-SGD epoch mismatch: privacy budget was calibrated for {cfg['epochs']} epochs "
             f"but training runs {epochs}. The reported epsilon would be invalid. Make "
-            f"dpsgd_dic.pkl['epochs'] match the training/metadata epochs."
+            f"'epochs' in dpsgd_config.json match the training/metadata epochs."
         )
 
     # Honor the configured accountant for BOTH calibration and the engine so the epsilon

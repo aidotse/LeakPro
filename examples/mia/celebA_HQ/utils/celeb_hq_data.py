@@ -10,7 +10,7 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import ConcatDataset, DataLoader, Subset, Dataset
 from torchvision import datasets, transforms
 from torchvision.datasets import ImageFolder
-import pickle
+from leakpro.utils.safe_io import load_population, save_population
 from torch import cat, float32, tensor
 
 
@@ -92,17 +92,18 @@ def get_celebA_hq_dataloader(data_path, train_config):
     train_fraction = train_config["data"]["f_train"]
     test_fraction = train_config["data"]["f_test"]
     batch_size = train_config["train"]["batch_size"]
-    data_dir =  train_config["data"]["data_dir"] + "/celeba_hq_data.pkl"
+    data_dir =  train_config["data"]["data_dir"] + "/celeba_hq_data.npz"
 
     if not os.path.exists(data_dir):
         population_dataset = celebHqDataset.from_celebHq(config=train_config)
-        with open(data_dir, "wb") as file:
-            pickle.dump(population_dataset, file)
-            print(f"Save data to {data_dir}")
+        # Save the population for LeakPro: the preprocessed image tensor and the identity labels.
+        # transform and indices stay at their defaults (None), so no extra params are stored.
+        save_population(data_dir, data=population_dataset.x, targets=population_dataset.y)
+        print(f"Save data to {data_dir}")
     else:
-        with open(data_dir, "rb") as file:
-            population_dataset = pickle.load(file)
-            print(f"Load data from {data_dir}")
+        population = load_population(data_dir)
+        population_dataset = celebHqDataset(population.data, population.targets)
+        print(f"Load data from {data_dir}")
     
     dataset_size = len(population_dataset)
     train_size = int(train_fraction * dataset_size)

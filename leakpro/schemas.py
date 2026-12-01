@@ -4,23 +4,71 @@
 #
 """Module that contains the schema definitions for the input handler."""
 
-from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Callable, Dict, List, Literal, Mapping, Optional, Union
 
 import numpy as np
 import optuna
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 from torch.nn import Module
+from torch.utils.data._utils.collate import default_collate, default_convert
 
 from leakpro.risk.schemas import UseCaseProfile
+from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import encode_param, normalize_param
 from leakpro.utils.seed import MAX_SEED
 
 ArrayOrScalar = Union[np.ndarray, np.integer, int, list]
 
-class OptimizerConfig(BaseModel):
+# Free-form parameter dicts that are stored in JSON metadata (model_metadata.json, shadow-model
+# metadata). NumPy scalars/arrays become plain Python values and tuples become lists. Tensors,
+# torch.dtype, torch.device and torch.nn classes/functions are kept as objects and written as tagged
+# JSON entries that are decoded back on load, so ``loss_cls(**params)`` and ``model_cls(**init_params)``
+# get the same arguments after a round trip. Anything else is rejected when the schema is built
+# (see leakpro.utils.safe_io.PARAM_TYPES_HELP).
+JsonDict = Annotated[
+    Dict[str, Any],
+    AfterValidator(lambda v: normalize_param(v, "params")),
+    PlainSerializer(encode_param, when_used="json"),
+]
+
+
+class JsonStoredModel(BaseModel):
+    """Base for schemas written to JSON: NaN/inf are written as ``NaN``/``Infinity`` instead of ``null``.
+
+    pydantic's default (``null``) would make a diverged run's ``loss: NaN`` unreadable on reload.
+    Subclasses' own ``model_config`` is merged with this one.
+    """
+
+    model_config = ConfigDict(ser_json_inf_nan="constants")
+
+
+#: DataLoader arguments that hold runtime objects. They are never stored in metadata params; a custom
+#: ``collate_fn`` is recorded by name in :attr:`DataLoaderConfig.collate_fn` instead.
+RUNTIME_ONLY_DATALOADER_ARGS = ("collate_fn", "worker_init_fn", "generator", "multiprocessing_context")
+
+
+def callable_reference(fn: Any) -> Optional[str]:  # noqa: ANN401
+    """Return a reference for a custom collate, or None for one of PyTorch's own.
+
+    A function is recorded as ``'module:qualname'``. A callable object (e.g. ``CausalLMCollate(pad_token_id=0)``)
+    is recorded as ``'module:Class()'``: it was built with arguments, so it cannot be looked up by name at
+    audit time and must come from the input handler.
+    """
+    if fn is None or fn in (default_collate, default_convert):  # default_convert: DataLoader(batch_size=None)
+        return None
+    if isinstance(fn, str):
+        return fn
+    if hasattr(fn, "__qualname__"):
+        return f"{getattr(fn, '__module__', '?')}:{fn.__qualname__}"
+    cls = type(fn)
+    return f"{cls.__module__}:{cls.__qualname__}()"
+
+
+class OptimizerConfig(JsonStoredModel):
     """Schema for optimizer parameters."""
 
     name: str = Field(..., description="Optimizer name")
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optimizer parameters")
+    params: Optional[JsonDict] = Field(default_factory=dict, description="Optimizer parameters")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -31,11 +79,11 @@ class OptimizerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
 
-class LossConfig(BaseModel):
+class LossConfig(JsonStoredModel):
     """Schema for loss function parameters."""
 
     name: str = Field(..., description="Loss function name")
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Loss function parameters")
+    params: Optional[JsonDict] = Field(default_factory=dict, description="Loss function parameters")
 
     @field_validator("name", mode="before")
     @classmethod
@@ -45,11 +93,41 @@ class LossConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
-class DataLoaderConfig(BaseModel):
-    """Schema for loss function parameters."""
+class DataLoaderConfig(JsonStoredModel):
+    """Schema for the training DataLoader's parameters (batch size, shuffle, workers, ...)."""
 
-    params: Dict[str, Any]
+    params: JsonDict
+    collate_fn: Optional[str] = Field(
+        default=None,
+        description=(
+            "'module:qualname' of the custom collate_fn used in training, or None for PyTorch's default. "
+            "Only a name: at audit time the function is taken from the input handler's collate_fn or looked "
+            "up by name in the user's own modules; nothing is imported because the metadata names it."
+        ),
+    )
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
+
+    @model_validator(mode="before")
+    @classmethod
+    def _split_runtime_args(cls, data: Any) -> Any:  # noqa: ANN401
+        """Move runtime-only DataLoader arguments out of ``params`` (a collate_fn is kept by name).
+
+        Applies to configs built from a live DataLoader and to metadata unpickled from an older
+        LeakPro, whose params still hold ``collate_fn=default_collate``, a generator, etc.
+        """
+        if not isinstance(data, Mapping) or not isinstance(data.get("params"), Mapping):
+            return data
+        data, params = dict(data), dict(data["params"])
+        collate_ref = callable_reference(params.pop("collate_fn", None))
+        if collate_ref is not None and data.get("collate_fn") is None:
+            data["collate_fn"] = collate_ref
+        for name in RUNTIME_ONLY_DATALOADER_ARGS[1:]:
+            value = params.pop(name, None)
+            if value is not None:
+                logger.warning(f"DataLoader {name}={value!r} cannot be stored in JSON metadata and is not recorded; "
+                               "loaders rebuilt from the metadata use the PyTorch default.")
+        data["params"] = params
+        return data
 
 class EvalModelConfig(BaseModel):
     """Schema for evaluation model parameters."""
@@ -97,7 +175,7 @@ class TargetConfig(BaseModel):
     model_class: str = Field(..., description="Class name of the model")
     target_folder: str = Field(..., description="Directory where target model data is stored")
     data_path: str = Field(..., description="Path to dataset file")
-    dpsgd_path: Optional[str] = Field(default=None, description="Path to DP-SGD metadata file")
+    dpsgd_path: Optional[str] = Field(default=None, description="Path to the DP-SGD config JSON (dpsgd_config.json)")
     # TODO: Change data_path description to be more descriptive, i.e path to target (or private) dataset.
 
     # MINV-specific field - optional
@@ -150,12 +228,12 @@ class LeakProConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
 
-class EvalOutput(BaseModel):
+class EvalOutput(JsonStoredModel):
     """Output of the evaluation procedure."""
 
     accuracy: float = Field(..., ge=0, le=1, description="Accuracy of the model")
     loss: float = Field(..., description="Loss of the model")
-    extra: Dict[str, Any] = Field(default_factory=dict, description="Additional evaluation metrics")
+    extra: JsonDict = Field(default_factory=dict, description="Additional evaluation metrics")
 
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
@@ -178,13 +256,13 @@ class TrainingOutput(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
 
-class MIAMetaDataSchema(BaseModel):
+class MIAMetaDataSchema(JsonStoredModel):
     """Schema for training metadata."""
 
     train_indices: List[int] = Field(..., min_length=1, description="Indices of training samples")
     test_indices: List[int] = Field(..., min_length=1, description="Indices of testing samples")
     num_train: int = Field(ge=0, description="Number of training samples")
-    init_params: Dict[str, Any] = Field(default_factory=dict, description="Model initialization parameters")
+    init_params: JsonDict = Field(default_factory=dict, description="Model initialization parameters")
     optimizer: OptimizerConfig = Field(..., description="Optimizer configuration")
     criterion: LossConfig = Field(..., description="Loss function configuration")
     data_loader: DataLoaderConfig = Field(..., description="DataLoader configuration")
@@ -195,16 +273,16 @@ class MIAMetaDataSchema(BaseModel):
 
     model_config = ConfigDict(from_attributes=True, extra="forbid")  # Prevent extra fields
 
-class ShadowModelTrainingSchema(BaseModel):
+class ShadowModelTrainingSchema(JsonStoredModel):
     """Schema for Shadow model metadata storage."""
 
-    init_params: Dict[str, Any] = Field(..., description="Model initialization parameters")
+    init_params: JsonDict = Field(..., description="Model initialization parameters")
     train_indices: List[int] = Field(..., description="Indices of training samples")
     num_train: int = Field(..., ge=0, description="Number of training samples")
     optimizer: str = Field(..., description="Optimizer name")
-    optimizer_params: Dict[str, Any] = Field(default_factory=dict, description="Optimizer parameters")
+    optimizer_params: JsonDict = Field(default_factory=dict, description="Optimizer parameters")
     criterion: str = Field(..., description="Criterion (loss function) name")
-    criterion_params: Dict[str, Any] = Field(default_factory=dict, description="Criterion parameters")
+    criterion_params: JsonDict = Field(default_factory=dict, description="Criterion parameters")
     epochs: int = Field(..., ge=1, description="Number of training epochs")
     batch_size: Optional[int] = Field(default=None, ge=1, description="Batch size used during training")
     train_result: EvalOutput = Field(..., description="Evaluation output for the training set")
@@ -216,10 +294,10 @@ class ShadowModelTrainingSchema(BaseModel):
 
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
-class DistillationModelTrainingSchema(BaseModel):
+class DistillationModelTrainingSchema(JsonStoredModel):
     """Schema for metadata storage for distillation."""
 
-    init_params: Dict[str, Any] = Field(..., description="Model initialization parameters")
+    init_params: JsonDict = Field(..., description="Model initialization parameters")
     train_indices: List[int] = Field(..., description="Indices of training samples used for distillation")
     num_train: int = Field(..., ge=0, description="Number of training samples used for distillation")
     optimizer: str = Field(..., description="Optimizer name")

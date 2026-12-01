@@ -15,6 +15,7 @@ from torchvision.models.resnet import BasicBlock
 
 from leakpro.attacks.gia_attacks.invertinggradients import InvertingConfig, InvertingGradients
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import load_state_dict
 
 if __name__ == "__main__":
     model = ResNet(BasicBlock, [5, 5, 5], num_classes=100, base_width=16 * 10)
@@ -36,7 +37,7 @@ if __name__ == "__main__":
     pre_train_epochs = 10
     model_path = "model_epochs_" + str(pre_train_epochs) + ".pth"
     if os.path.exists(model_path):
-        model.load_state_dict(torch.load(model_path))
+        model.load_state_dict(load_state_dict(model_path))  # torch.load(weights_only=True)
         logger.info(f"Model loaded from {model_path}")
     else:
         logger.info("No saved model found. Training from scratch...")

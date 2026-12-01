@@ -69,9 +69,15 @@ def dev() -> th.device:
 
 
 def load_state_dict(path: str, **kwargs: object) -> object:
-    """Load a PyTorch file without redundant fetches across MPI ranks."""
+    """Load a PyTorch file without redundant fetches across MPI ranks.
+
+    Always ``weights_only=True``: model and optimizer state dicts load fine that way, and anything
+    else in the file (a pickled class, a ``__reduce__`` payload) is rejected instead of executed.
+    """
+    if kwargs.pop("weights_only", True) is not True:
+        raise ValueError("dist_util.load_state_dict only loads with weights_only=True")
     if MPI is None:
-        return th.load(path, **kwargs)
+        return th.load(path, weights_only=True, **kwargs)
     chunk_size = 2 ** 30  # MPI has a relatively small size limit
     if MPI.COMM_WORLD.Get_rank() == 0:
         with bf.BlobFile(path, "rb") as f:
@@ -88,7 +94,7 @@ def load_state_dict(path: str, **kwargs: object) -> object:
         for _ in range(num_chunks):
             data += MPI.COMM_WORLD.bcast(None)
 
-    return th.load(io.BytesIO(data), **kwargs)
+    return th.load(io.BytesIO(data), weights_only=True, **kwargs)
 
 
 def get_rank() -> int:

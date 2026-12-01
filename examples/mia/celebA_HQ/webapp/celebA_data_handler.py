@@ -13,11 +13,16 @@ class CelebADataHandler(AbstractInputHandler, role="data"):
     """Provides UserDataset for CelebA-HQ. No training logic."""
 
     class UserDataset(AbstractInputHandler.UserDataset):
-        def __init__(self, data, targets, transform=None, indices=None):
+        def __init__(self, data, targets, transform=None, indices=None, **kwargs):
             self.data = data
             self.targets = targets
             self.transform = transform
             self.indices = indices
+            # LeakPro rebuilds the population as UserDataset(data, targets, **params), where params are
+            # the extras stored in the uploaded .npz (the webapp keeps its own feature_names in a separate
+            # .meta.json, not in params). Accept and keep any extra keyword arguments.
+            for key, value in kwargs.items():
+                setattr(self, key, value)
 
         def __len__(self):
             return len(self.targets)

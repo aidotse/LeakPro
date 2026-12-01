@@ -40,28 +40,28 @@ try:
     if not candidates:
         raise ValueError("No nn.Module subclass found in arch file")
 
-    # --- Priority 1: init_params from model_metadata.pkl ---
+    # --- Priority 1: init_params from model_metadata.json (plain JSON, never unpickled) ---
     init_params = {}
     if weights_path != "none":
-        import joblib
-        meta_path = pathlib.Path(weights_path).parent / "model_metadata.pkl"
+        meta_path = pathlib.Path(weights_path).parent / "model_metadata.json"
         if meta_path.exists():
             try:
-                meta = joblib.load(str(meta_path))
-                init_params = getattr(meta, "init_params", {}) or {}
+                # Decode tagged entries (tensors, dtypes, torch.nn classes) the way MIAMetaDataSchema does,
+                # so the constructor gets the same arguments as in the audit.
+                from leakpro.utils.safe_io import normalize_param
+                init_params = normalize_param(
+                    json.loads(meta_path.read_text()).get("init_params") or {}, "init_params")
             except Exception:
-                pass
+                init_params = {}
 
     # --- Priority 2: auto-detect from state dict (no metadata yet) ---
+    # weights_only=True only: a file holding anything but tensors is rejected, never unpickled.
     _cached_state = None
     if not init_params and weights_path != "none":
         try:
             _cached_state = torch.load(weights_path, map_location="cpu", weights_only=True)
         except Exception:
-            try:
-                _cached_state = torch.load(weights_path, map_location="cpu", weights_only=False)
-            except Exception:
-                pass
+            pass
         if isinstance(_cached_state, dict) and "state_dict" in _cached_state:
             _cached_state = _cached_state["state_dict"]
         if isinstance(_cached_state, dict):
@@ -114,10 +114,7 @@ try:
         if _cached_state is not None:
             state = _cached_state
         else:
-            try:
-                state = torch.load(weights_path, map_location="cpu", weights_only=True)
-            except Exception:
-                state = torch.load(weights_path, map_location="cpu", weights_only=False)
+            state = torch.load(weights_path, map_location="cpu", weights_only=True)
             if isinstance(state, dict) and "state_dict" in state:
                 state = state["state_dict"]
         if isinstance(state, dict):

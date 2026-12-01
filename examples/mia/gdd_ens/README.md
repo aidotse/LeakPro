@@ -68,7 +68,7 @@ cd examples/mia/gdd_ens
 jupyter notebook gdd_main.ipynb
 ```
 
-Run the cells top to bottom. The first run builds and caches `data/gdd_ens.pkl` (~680 MB for
+Run the cells top to bottom. The first run builds and caches `data/gdd_ens.npz` (~680 MB for
 the ~36,976 x 4,599 float32 population; reading the 860 MB feature table peaks at several GB
 of RAM — a one-time cost), trains the target, then runs the audit and writes a PDF report
 under `leakpro_output/`.
@@ -110,7 +110,7 @@ non-DP baseline above. Files: `gdd_model_handler_dpsgd.py`, `audit_dpsgd.yaml`,
   DP-trained shadows, not non-private ones.
 - **Each ε gets its own `output_dir`.** LeakPro's shadow-model cache key is the training recipe
   (`init_params`, optimizer, epochs), which does **not** include the DP noise level (that lives in
-  `dpsgd_dic.pkl`). Reusing one `output_dir` across the sweep would silently reuse the first ε's
+  `dpsgd_config.json`). Reusing one `output_dir` across the sweep would silently reuse the first ε's
   shadows for every ε; the notebook writes a distinct `output_dir` per ε to force a retrain.
 - **Optimizer matches the baseline (Adam)** so the only thing changing across the sweep is the
   added noise + per-sample clipping; δ defaults to `1e-5` (< 1/N). Tune ε, δ, `max_grad_norm`,

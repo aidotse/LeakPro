@@ -11,8 +11,8 @@ Usage:
     leakpro = LeakPro(CelebADataHandler, config_path, model_handler=CelebAModelHandlerDPsgd)
 """
 
+import json
 import os
-import pickle
 from pathlib import Path
 
 import torch
@@ -112,10 +112,10 @@ def _resolve_dpsgd_metadata_path(configs, explicit_path: str | None = None) -> s
             return target_path
         target_folder = getattr(target_cfg, "target_folder", None)
         if target_folder:
-            return str(Path(target_folder) / "dpsgd_dic.pkl")
+            return str(Path(target_folder) / "dpsgd_config.json")
     raise FileNotFoundError(
         "DP-SGD is enabled but no DP-SGD metadata path could be resolved. "
-        "Set `target.dpsgd_path` in audit.yaml, or place `dpsgd_dic.pkl` inside `target.target_folder`."
+        "Set `target.dpsgd_path` in audit.yaml, or place `dpsgd_config.json` inside `target.target_folder`."
     )
 
 
@@ -260,8 +260,8 @@ def _setup_dpsgd(model, optimizer, dataloader, dpsgd_path):
 
     if not os.path.exists(dpsgd_path):
         raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_path}")
-    with open(dpsgd_path, "rb") as f:
-        cfg = pickle.load(f)
+    with open(dpsgd_path, encoding="utf-8") as f:
+        cfg = json.load(f)
     logger.info(f"DP-SGD config loaded from {dpsgd_path}: {cfg}")
 
     accountant = cfg.get("accountant", "prv")

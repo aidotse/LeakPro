@@ -42,12 +42,12 @@ def make_revalidate_fn(run_dir: Path, pop_path: str, rmia_config: dict, seed: in
     def revalidate_fn(params: dict):  # noqa: ANN202
         trial_dir = _config_dir(run_dir, params)
         target_folder = trial_dir / "target"
-        if not (target_folder / "target_model.pkl").exists():
+        if not (target_folder / "target_model.pt").exists():
             raise FileNotFoundError(
                 f"No trained target for config {params} at {target_folder}. "
                 "Run the optimization with the same settings yaml first."
             )
-        dpsgd_path = target_folder / "dpsgd_dic.pkl"
+        dpsgd_path = target_folder / "dpsgd_config.json"
         val_dir = trial_dir / "validation_audit"
         config_path = trial_dir / "validation_audit.yaml"
         _write_audit_yaml(config_path, pop_path, target_folder, dpsgd_path, val_dir, rmia_config, seed)
@@ -71,7 +71,7 @@ def main() -> None:
 
     storage = f"sqlite:///{run_dir / 'study.db'}"
     study = optuna.load_study(study_name=DEFAULT_STUDY_NAME, storage=storage)
-    pop_path = str(run_dir / "population.pkl")
+    pop_path = str(run_dir / "population.npz")
 
     # Same RMIA settings as the loop, but with the stronger reference count.
     rmia_config = {**cfg["rmia"], "num_shadow_models": args.n_shadow}

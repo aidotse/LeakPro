@@ -6,7 +6,7 @@
 
 This is *training* code, which LeakPro always leaves to the user's handler — the
 attack is not here. The one thing it does specially is read the DP-SGD noise
-multiplier and clipping norm *directly* from the ``dpsgd_dic.pkl`` the optimization run
+multiplier and clipping norm *directly* from the ``dpsgd_config.json`` the optimization run
 writes, because those two are optimization knobs. Training itself is the
 library's one DP-SGD loop, :func:`leakpro.optimization.fit_dpsgd`, reached from
 :func:`dp_train` for the target and, through :meth:`CifarDPHandler.train`, for the
@@ -14,7 +14,7 @@ RMIA shadow models — so shadow models are trained by exactly the code and
 configuration that trained the candidate target.
 """
 
-import pickle
+import json
 from pathlib import Path
 
 import torch
@@ -57,8 +57,8 @@ def _load_dpsgd_config(dpsgd_path: str) -> dict:
     path = Path(dpsgd_path)
     if not path.exists():
         raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_path}")
-    with path.open("rb") as f:
-        return pickle.load(f)
+    with path.open(encoding="utf-8") as f:
+        return json.load(f)
 
 
 def evaluate(dataloader: DataLoader, model: nn.Module, criterion: nn.Module,

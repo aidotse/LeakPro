@@ -24,7 +24,7 @@ target:
   module_path: "./utils/celeb_hq_model.py"
   model_class: "ResNet18" 
   target_folder: "./target"
-  data_path: "./data/celeba_hq_data.pkl"
+  data_path: "./data/celeba_hq_data.npz"
 
 shadow_model:
   

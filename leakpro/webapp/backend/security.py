@@ -31,7 +31,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable
+from typing import BinaryIO, Iterable
 
 from fastapi import HTTPException
 
@@ -206,90 +206,6 @@ def safe_copy(src: Path, dest: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Restricted unpickling
-# ---------------------------------------------------------------------------
-
-#: The only classes ever resolved for real while inspecting a pickle.
-_PICKLE_ALLOWLIST = {
-    ("builtins", "dict"), ("builtins", "list"), ("builtins", "set"),
-    ("builtins", "tuple"), ("builtins", "frozenset"), ("builtins", "bytearray"),
-    ("builtins", "bytes"), ("builtins", "str"), ("builtins", "int"),
-    ("builtins", "float"), ("builtins", "bool"), ("builtins", "complex"),
-    ("builtins", "object"), ("collections", "OrderedDict"),
-}
-
-
-def _make_stub(name: str) -> type:
-    """Build an inert stand-in class for a pickled type we refuse to resolve."""
-
-    def __init__(self: Any, *_args: Any, **_kwargs: Any) -> None:  # noqa: N807, ANN401
-        pass
-
-    def __setstate__(self: Any, state: Any) -> None:  # noqa: N807, ANN401
-        # Keep the attribute names so callers can inspect which fields exist.
-        if isinstance(state, dict):
-            self.__dict__.update(state)
-        elif isinstance(state, tuple) and state and isinstance(state[0], dict):
-            self.__dict__.update(state[0])
-
-    def _append(self: Any, *_a: Any, **_k: Any) -> None:  # noqa: ANN401  (pickle protocol)
-        pass
-
-    return type(f"Stub_{name}", (), {
-        "__init__": __init__,
-        "__setstate__": __setstate__,
-        "append": _append,
-        "extend": _append,
-        "__setitem__": _append,
-    })
-
-
-class RestrictedUnpickler:
-    """Unpickler that never resolves an attacker-chosen callable.
-
-    ``pickle`` executes whatever ``find_class`` returns, so an unpickler that
-    calls ``super().find_class()`` first — as the previous ``_SafeUnpickler``
-    did — will happily resolve ``posix.system`` and run it. This one resolves
-    only the allowlist above and substitutes an inert stub for everything else,
-    which is enough to read a metadata object's field names without ever
-    constructing the real classes.
-    """
-
-    def __init__(self, file) -> None:  # noqa: ANN001
-        import pickle
-
-        outer = self
-
-        class _Impl(pickle.Unpickler):
-            def find_class(self, module: str, name: str):  # noqa: ANN202
-                if (module, name) in _PICKLE_ALLOWLIST:
-                    return super().find_class(module, name)
-                return outer._stub_for(name)
-
-        self._impl = _Impl(file)
-        self._stubs: dict[str, type] = {}
-
-    def _stub_for(self, name: str) -> type:
-        if name not in self._stubs:
-            self._stubs[name] = _make_stub(name)
-        return self._stubs[name]
-
-    def load(self) -> Any:  # noqa: ANN401
-        """Deserialize the stream, substituting stubs for disallowed classes."""
-        return self._impl.load()
-
-
-def load_metadata_fields(path: Path):  # noqa: ANN201
-    """Read a ``model_metadata.pkl`` for field inspection only.
-
-    Uses :class:`RestrictedUnpickler`, so a malicious metadata file cannot
-    execute code during this check.
-    """
-    with open(path, "rb") as handle:
-        return RestrictedUnpickler(handle).load()
-
-
-# ---------------------------------------------------------------------------
 # Error hygiene
 # ---------------------------------------------------------------------------
 
@@ -323,9 +239,9 @@ def startup_banner(host: str | None = None) -> str:
         ]
     lines += [
         "",
-        "  This backend executes user-supplied Python by design; pickled uploads",
-        "  (.pkl/.pt) also run code on load, so only use them for files you made",
-        "  yourself — prefer .npz/Parquet for third-party data. Do NOT expose",
-        "  this port to an untrusted network. See leakpro/webapp/SECURITY.md.",
+        "  This backend executes user-supplied Python (arch.py, handler.py) by",
+        "  design. Datasets (.npz/.npy/CSV/JSON/Parquet), weights (weights_only)",
+        "  and metadata (JSON) never run code on load. Do NOT expose this port",
+        "  to an untrusted network. See leakpro/webapp/SECURITY.md.",
     ]
     return "\n".join(lines)

@@ -122,7 +122,7 @@ class GRUD(nn.Module):
             hidden_size: dimension of hidden_state
             X_mean: the mean of the historical input data
             batch_size: batch size for training
-            dpsgd_path: path to the DP-SGD config pickle, if using DP-SGD mode
+            dpsgd_path: path to the DP-SGD config JSON (dpsgd_config.json), if using DP-SGD mode
             bn_flag: whether to use batch normalization (default: False)
             output_last: whether to output the last hidden state (default: False)
             batch_first: whether the input is in (batch, time, features) format (default: True)

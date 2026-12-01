@@ -5,7 +5,7 @@
 """CIFAR training handler for the webapp: upload this as the training handler in Step 2.
 
 Provides ``train()`` and ``eval()``. Training uses DP-SGD when the webapp passes
-``dpsgd_metadata_path``, and the plain loop otherwise; LeakPro's shadow models always take the plain
+``dpsgd_metadata_path`` (the path of the job's ``dpsgd_config.json``), and the plain loop otherwise; LeakPro's shadow models always take the plain
 loop. Both paths use the same cosine LR schedule, so a DP-SGD target and its shadow models differ
 only in DP-SGD itself.
 
@@ -21,8 +21,8 @@ stopping. Records held out that way are labelled members in the model metadata b
 on, which mislabels membership in the audit.
 """
 
+import json
 import os
-import pickle
 
 import torch
 from torch import no_grad, optim
@@ -137,8 +137,9 @@ def _train_dpsgd(dataloader, model, criterion, optimizer, epochs,  # noqa: ANN00
 
     if not os.path.exists(dpsgd_metadata_path):
         raise FileNotFoundError(f"DP-SGD config not found: {dpsgd_metadata_path}")
-    with open(dpsgd_metadata_path, "rb") as f:
-        config = pickle.load(f)  # noqa: S301 - written by the webapp for this job
+    # dpsgd_config.json, a plain JSON dict the webapp writes for this job.
+    with open(dpsgd_metadata_path, encoding="utf-8") as f:
+        config = json.load(f)
 
     accountant = config.get("accountant", "prv")
     noise_multiplier = get_noise_multiplier(

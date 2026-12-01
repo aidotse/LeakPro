@@ -179,8 +179,19 @@ target:
   module_path: "./target_model_class.py"
   model_class: "MyModel"
   target_folder: "./target"
-  data_path: "./data/dataset.pkl"
+  data_path: "./data/dataset.npz"
 ```
+
+LeakPro reads three files, none of which can execute code when loaded:
+
+| File | What it holds | How to write it |
+|---|---|---|
+| `data_path` (`.npz`) | the population: a data array, a target array and your `UserDataset`'s extra parameters | `leakpro.utils.safe_io.save_population(path, data=..., targets=..., **params)` |
+| `target_folder/target_model.pt` | the model's `state_dict()`, loaded with `torch.load(weights_only=True)` | `LeakPro.save_target_model(model, target_folder)` |
+| `target_folder/model_metadata.json` | train/test indices, optimizer, loss, training results | `LeakPro.save_mia_metadata(LeakPro.make_mia_metadata(...), target_folder)` |
+
+LeakPro never loads pickle files (`.pkl`). If you have artefacts from an older version, see
+[MIGRATING_FROM_PICKLE.md](MIGRATING_FROM_PICKLE.md).
 
 For full documentation see the **[LeakPro Wiki](https://github.com/aidotse/LeakPro/wiki)**:
 - [Attack Modules overview](https://github.com/aidotse/LeakPro/wiki/Attack-Modules)
