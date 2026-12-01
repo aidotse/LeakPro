@@ -9,6 +9,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+from .errors import client_error, new_error_id
 from .models import CompatResult
 
 logger = logging.getLogger("leakpro.webapp.checker")
@@ -22,9 +23,14 @@ import torch.nn.functional as F
 arch_path    = sys.argv[1]
 weights_path = sys.argv[2]
 shape_json   = sys.argv[3]
-data_path    = sys.argv[4] if len(sys.argv) > 4 else "none"
+data_path    = sys.argv[4]
+job_dir      = sys.argv[5]
 
 data_shape = json.loads(shape_json)
+
+# Client-visible errors keep only the frames in the operator's own files (relative to the job
+# directory) and redact every other path; the full traceback goes to stderr, which the server logs.
+from leakpro.webapp.backend.errors import clean_message, format_user_traceback
 
 try:
     spec = importlib.util.spec_from_file_location("user_arch", arch_path)
@@ -158,11 +164,18 @@ try:
             result["sample_outputs"] = sample_outputs
         except Exception as _se:
             # The main check passed; report why the sample pass did not, never hide it.
+            traceback.print_exc()
             result["sample_outputs"] = None
-            result["sample_error"] = f"{type(_se).__name__}: {_se}"
+            _msg = clean_message(str(_se), job_dir)
+            result["sample_error"] = f"{type(_se).__name__}: {_msg}" if _msg else type(_se).__name__
     print(json.dumps(result))
-except Exception:
-    print(json.dumps({"ok": False, "error": traceback.format_exc()}))
+except Exception as _e:
+    traceback.print_exc()
+    _user_tb = format_user_traceback(_e, job_dir, exclude=[__file__])
+    if _user_tb is None:
+        _msg = clean_message(str(_e), job_dir)
+        _user_tb = f"{type(_e).__name__}: {_msg}" if _msg else type(_e).__name__
+    print(json.dumps({"ok": False, "error": _user_tb}))
 """)
 
 
@@ -173,7 +186,8 @@ def run_check(
     data_path: Path | None = None,
 ) -> CompatResult:
     """Run compat check in an isolated subprocess. Returns CompatResult."""
-    runner = Path(arch_path).parent / "_leakpro_check_runner.py"
+    job_dir = Path(arch_path).parent
+    runner = job_dir / "_leakpro_check_runner.py"
     runner.write_text(_RUNNER_SCRIPT)
     cmd = [
         sys.executable,
@@ -181,9 +195,9 @@ def run_check(
         str(arch_path),
         str(weights_path) if weights_path else "none",
         json.dumps(data_shape),
+        str(data_path) if data_path is not None else "none",
+        str(job_dir),
     ]
-    if data_path is not None:
-        cmd.append(str(data_path))
     try:
         result = subprocess.run(  # noqa: S603
             cmd,
@@ -192,16 +206,21 @@ def run_check(
             timeout=60,
         )
         raw = result.stdout.strip()
-        if not raw:
-            return CompatResult(ok=False, error=result.stderr or "No output from check subprocess")
-        data = json.loads(raw)
-        if data.get("sample_error"):
-            logger.warning("Compatibility check: model loaded but the sample pass failed: %s",
-                           data["sample_error"])
+        data = json.loads(raw) if raw else None
+        if data is None or not data.get("ok") or data.get("sample_error"):
+            # The subprocess's stderr holds the full traceback: server log only, tied to the client
+            # message by the error id.
+            eid = new_error_id()
+            logger.error("Compatibility check failed (error id %s); subprocess stderr:\n%s", eid, result.stderr)
+            if data is None:
+                return CompatResult(ok=False, error=f"The compatibility check produced no result (error id {eid})")
+            for key in ("error", "sample_error"):
+                if data.get(key):
+                    data[key] = f"{data[key]} (error id {eid})"
         return CompatResult(**data)
     except subprocess.TimeoutExpired:
         return CompatResult(ok=False, error="Compatibility check timed out (>60s)")
     except Exception as e:
-        return CompatResult(ok=False, error=str(e))
+        return CompatResult(ok=False, error=client_error(e, "Compatibility check failed", job_dir))
     finally:
         runner.unlink(missing_ok=True)

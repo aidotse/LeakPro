@@ -16,6 +16,8 @@ from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE
 from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json
 
+from .errors import NoTracebackFormatter, client_error, new_error_id, user_code_traceback
+
 logger = logging.getLogger("leakpro.webapp.worker")
 
 
@@ -24,11 +26,21 @@ logger = logging.getLogger("leakpro.webapp.worker")
 # ---------------------------------------------------------------------------
 
 class _QueueHandler(logging.Handler):
+    """Copies ``leakpro`` log records to a job's log stream, without tracebacks.
+
+    Records from ``leakpro.webapp.*`` are server-side diagnostics (e.g. the full traceback behind a
+    client_error id) and are skipped; exception and stack text is never formatted, because the log
+    stream is client-visible. Both stay in the server log.
+    """
+
     def __init__(self, q: queue.Queue) -> None:
         super().__init__()
         self._q = q
+        self.setFormatter(NoTracebackFormatter("%(asctime)s  %(levelname)-8s  %(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name == "leakpro.webapp" or record.name.startswith("leakpro.webapp."):
+            return
         self._q.put(self.format(record))
 
 
@@ -158,7 +170,6 @@ def run_audit_job(
     """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place."""
     leakpro_logger = logging.getLogger("leakpro")
     handler = _QueueHandler(log_q)
-    handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s"))
     leakpro_logger.addHandler(handler)
 
     try:
@@ -364,12 +375,15 @@ def run_audit_job(
         log_q.put("[worker] All audits complete.")
 
     except Exception as e:  # noqa: BLE001
-        import traceback
+        # /status gets the one-line client-safe form; the log stream gets only the frames in the
+        # operator's own code. Both log the full traceback server-side with their error id.
+        eid = new_error_id()
         job_state["status"] = "failed"
-        job_state["error"] = str(e)
+        job_state["error"] = client_error(e, "Audit failed", job_dir, error_id=eid)
         if save_job:
             save_job(job_id)
-        log_q.put(f"[worker] FAILED: {e}\n{traceback.format_exc()}")
+        for line in user_code_traceback(e, job_dir, "[worker] FAILED", error_id=eid, log=False).splitlines():
+            log_q.put(line)
     finally:
         leakpro_logger.removeHandler(handler)
 

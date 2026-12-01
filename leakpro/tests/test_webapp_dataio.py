@@ -464,7 +464,7 @@ class TestUploadEndpoint:
         job_id = client.post("/jobs", headers=auth).json()["job_id"]
 
         def _boom(*_a: object, **_k: object) -> None:
-            raise RuntimeError("unforeseen converter failure")
+            raise RuntimeError("unforeseen converter failure in /srv/leakpro/internal/convert.py")
 
         original = backend_main.convert_upload
         backend_main.convert_upload = _boom
@@ -475,7 +475,10 @@ class TestUploadEndpoint:
         finally:
             backend_main.convert_upload = original
         assert res.status_code == 400, res.text
-        assert "unforeseen" not in res.text  # safe_detail hides internals
+        # client_error keeps the message for the operator but never a server path.
+        detail = res.json()["detail"]
+        assert "RuntimeError: unforeseen converter failure in <server path>" in detail
+        assert "/srv/leakpro" not in detail and "error id" in detail
 
     def test_hostile_npz_upload_rejected(self: Self) -> None:
         """A pickled-object .npz is rejected with 400 at upload time."""

@@ -9,6 +9,7 @@ import logging
 import queue
 import shutil
 import threading
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -16,7 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -272,16 +274,18 @@ from .dataio import convert_upload, load_dataset
 from .security import (
     ALLOWED_ORIGINS,
     bearer_from_header,
+    client_error,
     confine,
     origin_is_allowed,
     path_is_protected,
+    redact_paths,
     safe_copy,
-    safe_detail,
     safe_name,
     safe_suffix,
     save_upload,
     startup_banner,
     token_is_valid,
+    user_code_traceback,
 )
 from .models import (
     ArchConfig,
@@ -356,6 +360,17 @@ def _save_job(job_id: str) -> None:
         pass  # Never crash a request just because we couldn't save
 
 
+def _write_train_log_only(log_file: Any, text: str) -> None:
+    """Append ``text`` (e.g. a full traceback) to a model's train.log on disk, never to the log stream."""
+    if log_file is None:
+        return
+    try:
+        log_file.write(text if text.endswith("\n") else text + "\n")
+        log_file.flush()
+    except (OSError, ValueError):
+        pass  # a closed or unwritable log file must not mask the original error
+
+
 def _load_jobs() -> None:
     """On startup, restore all persisted jobs from state.json files."""
     for job_dir in JOBS_ROOT.iterdir():
@@ -391,6 +406,21 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="LeakPro Webapp API", version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(HTTPException)
+async def _redact_http_exception(request: Request, exc: HTTPException):
+    """Pass every HTTPException detail through the path redaction before it reaches the client.
+
+    Details we write ourselves are kept as they are, but some embed a path (safe_io and
+    load_population messages quote '{path}'); paths inside the request's job directory become
+    relative, every other absolute path becomes "<server path>".
+    """
+    if isinstance(exc.detail, str):
+        parts = request.url.path.split("/")
+        job_id = parts[2] if len(parts) > 2 and parts[1] == "jobs" and parts[2] in _jobs else None
+        exc.detail = redact_paths(exc.detail, _job_dir(job_id) if job_id else None)
+    return await http_exception_handler(request, exc)
 
 
 @app.middleware("http")
@@ -497,9 +527,8 @@ async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
     except HTTPException:
         raise
     except Exception as e:
-        _logger.exception("convert_upload failed for job %s", job_id)
         raise HTTPException(status_code=400,
-                            detail=safe_detail(e, "Failed to convert upload")) from e
+                            detail=client_error(e, "Failed to convert upload", _job_dir(job_id))) from e
     if converted is None:
         raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
     dest, meta = converted
@@ -526,8 +555,8 @@ async def set_data_path(job_id: str, body: dict) -> DataMeta:
     except HTTPException:
         raise
     except Exception as e:
-        _logger.exception("inspect failed for job %s", job_id)
-        raise HTTPException(status_code=400, detail=safe_detail(e, "Failed to inspect file")) from e
+        raise HTTPException(status_code=400,
+                            detail=client_error(e, "Failed to inspect file", _job_dir(job_id))) from e
     job["data_path"] = str(path)
     job["data_meta"] = meta.model_dump()
     _save_job(job_id)
@@ -692,7 +721,8 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
         located = [err for err in errors if err.get("loc")]
         if not located:  # only document-level errors (e.g. the top level is not an object)
             return {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
-                    "error": safe_detail(e, "Metadata is not a JSON object with the expected fields")}
+                    "error": client_error(e, "Metadata is not a JSON object with the expected fields",
+                                          _job_dir(job_id))}
         # A top-level field is missing only if pydantic says so for the field itself; an error deeper in a
         # field that is present (train_result.accuracy = 1.2) or an unknown extra key makes it invalid.
         missing_set = {str(err["loc"][0]) for err in located if err.get("type") == "missing" and len(err["loc"]) == 1}
@@ -704,11 +734,11 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
             f"invalid: {', '.join(invalid)}" if invalid else "") if part)
         return {"ok": False, "present_fields": [k for k in required if k not in missing_set],
                 "missing_fields": missing, "invalid_fields": invalid,
-                "error": safe_detail(e, f"Metadata fields {summary}")}
+                "error": client_error(e, f"Metadata fields {summary}", _job_dir(job_id))}
     except Exception as e:
-        _logger.exception("metadata validation failed for job %s", job_id)
         return {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
-                "error": safe_detail(e, "Failed to read metadata (expected model_metadata.json)")}
+                "error": client_error(e, "Failed to read metadata (expected model_metadata.json)",
+                                      _job_dir(job_id))}
 
 
 @app.post("/jobs/{job_id}/weights-path")
@@ -1093,8 +1123,10 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 LeakPro.save_mia_metadata(metadata, target_folder)
                 log_q.put(f"[train] {TARGET_METADATA_FILE} saved  (train={len(train_indices_list)}, test={len(test_indices_list)})")
             except Exception as _meta_err:  # noqa: BLE001
-                import traceback as _tb
-                log_q.put(f"[train] WARNING: could not save {TARGET_METADATA_FILE}: {_meta_err}\n{_tb.format_exc()}")
+                # The log stream gets the cleaned error; train.log on disk keeps the full traceback.
+                log_q.put("[train] WARNING: " + client_error(
+                    _meta_err, f"could not save {TARGET_METADATA_FILE}", job_dir))
+                _write_train_log_only(_train_log_file, traceback.format_exc())
             train_acc = None
             test_acc = None
             loss_history: list = []
@@ -1131,11 +1163,15 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             }))
 
         except Exception as e:  # noqa: BLE001
-            import traceback
             model_entry = next((m for m in job.get("models", []) if m["name"] == params.name), {})
             model_entry["status"] = "error"
             _save_job(job_id)
-            log_q.put(f"[train] FAILED {params.name}: {e}\n{traceback.format_exc()}")
+            # The log stream shows only the frames in the operator's own code (arch.py, handler.py);
+            # train.log on disk and the server log keep the full traceback.
+            report = user_code_traceback(e, _job_dir(job_id), f"[train] FAILED {params.name}")
+            for line in report.splitlines():
+                log_q.put(line)
+            _write_train_log_only(_train_log_file, traceback.format_exc())
         finally:
             _sys.stdout = old_stdout
             log_q.put = _orig_log_q_put
@@ -1239,7 +1275,7 @@ def _measured_blocks(model: dict) -> dict[str, dict]:
             blocks[str(alpha)] = {"measured": measured.model_dump(), "skipped": skipped,
                                   "below_chance": below_chance}
         except Exception as e:  # noqa: BLE001 - surfaced per operating point rather than failing the request
-            blocks[str(alpha)] = {"error": str(e)}
+            blocks[str(alpha)] = {"error": client_error(e, f"Cannot measure at alpha={alpha}")}
     return blocks
 
 
@@ -1295,7 +1331,7 @@ async def assess_job_risk(job_id: str, req: RiskRequest) -> RiskResponse:
             )
             assessments[name] = assessment.model_dump()
         except Exception as e:  # noqa: BLE001 - surfaced per model rather than failing the request
-            unassessable[name] = str(e)
+            unassessable[name] = client_error(e, "Cannot assess risk", _job_dir(job_id))
 
     if not assessments and not unassessable:
         raise HTTPException(status_code=404, detail="No models found for this job")
@@ -1327,7 +1363,8 @@ async def get_sample_data(job_id: str, index: int):
         return {"index": index, "label": int(label), "features": row,
                 "feature_names": feature_names}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500,
+                            detail=client_error(e, "Cannot read sample", _job_dir(job_id))) from e
 
 
 @app.get("/jobs/{job_id}/sample_image/{index}")

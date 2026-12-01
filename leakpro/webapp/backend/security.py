@@ -208,15 +208,16 @@ def safe_copy(src: Path, dest: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> int:
 # ---------------------------------------------------------------------------
 # Error hygiene
 # ---------------------------------------------------------------------------
-
-def safe_detail(exc: BaseException, context: str) -> str:
-    """A client-safe error string.
-
-    Full tracebacks leak absolute server paths, the install layout and library
-    versions — exactly what an attacker needs to aim a path traversal — so they
-    are logged server-side and never returned.
-    """
-    return f"{context}: {type(exc).__name__}"
+# Every client-visible error goes through these helpers (defined in errors.py,
+# which has no import-time side effects so the /check subprocess can use it):
+#
+# - client_error(exc, context, job_dir): "<context>: <Type>: <message> (error id <id>)",
+#   with paths in the job directory made relative and every other absolute path
+#   replaced by "<server path>". The full traceback is logged server-side with the id.
+# - user_code_traceback(exc, job_dir, context): only the traceback frames inside the
+#   job directory (the operator's own arch.py / handler.py), for debugging uploads.
+# - redact_paths(text, job_dir): the path cleaning alone, for messages we wrote.
+from .errors import client_error, redact_paths, user_code_traceback  # noqa: E402, F401
 
 
 def startup_banner(host: str | None = None) -> str:

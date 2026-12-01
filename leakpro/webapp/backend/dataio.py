@@ -38,6 +38,7 @@ from leakpro.utils.safe_io import (
     save_population,
 )
 
+from .errors import client_error
 from .inspector import _guess_type
 from .models import DataMeta
 
@@ -172,7 +173,7 @@ def _from_table(path: Path) -> tuple[np.ndarray, np.ndarray, list]:
             df = pd.read_json(path, lines=(suffix == ".jsonl"))
     except Exception as e:  # noqa: BLE001 - pandas/pyarrow raise many types here
         raise HTTPException(status_code=400,
-                            detail=f"Could not parse {suffix} file: {e}") from e
+                            detail=client_error(e, f"Could not parse {suffix} file", path.parent)) from e
 
     if df.shape[1] == 0:
         raise HTTPException(status_code=400, detail="File has no columns.")
@@ -186,7 +187,7 @@ def _from_table(path: Path) -> tuple[np.ndarray, np.ndarray, list]:
     except (TypeError, ValueError) as e:
         raise HTTPException(
             status_code=400,
-            detail=f"Non-numeric feature columns; encode them first ({e}).",
+            detail=client_error(e, "Non-numeric feature columns; encode them first", path.parent),
         ) from e
     return data, targets, list(features.columns)
 
@@ -223,7 +224,8 @@ def convert_upload(src: Path, out_dir: Path) -> Optional[tuple[Path, DataMeta]]:
         save_population(dest, data, targets, **params)
         save_json({"feature_names": feature_names}, _meta_path(dest))
     except (TypeError, ValueError, LegacyPickleFormatError) as e:
-        raise HTTPException(status_code=400, detail=f"Could not store the dataset: {e}") from e
+        raise HTTPException(status_code=400,
+                            detail=client_error(e, "Could not store the dataset", out_dir)) from e
 
     item_shape = list(data.shape[1:]) if data.ndim > 1 else [1]
     meta = DataMeta(

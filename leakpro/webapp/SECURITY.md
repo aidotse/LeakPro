@@ -37,6 +37,22 @@ The WebSocket log stream takes its token as a query parameter, because browsers
 cannot set an `Authorization` header on a WebSocket. WebSockets are exempt from
 CORS, so the origin is checked explicitly before `accept()`.
 
+## Error messages
+
+Errors returned to the client (HTTP `detail`, `/check`, `/status`, `/results`,
+`/risk`, the WebSocket log stream) never contain a full traceback or a server
+path. They have the form `<context>: <ExceptionType>: <message> (error id <id>)`:
+
+- paths inside the job directory are shown relative to it (`models/m1/arch.py`);
+- every other absolute path (including `site-packages`) becomes `<server path>`;
+- the message is one line, at most 500 characters.
+
+Failures inside uploaded code (`arch.py`, `handler.py`, `dataset_handler.py`)
+also show the traceback frames from those files only, with relative paths, so
+you can debug your own code. The full traceback is written to the server log
+(logger `leakpro.webapp`) and, for training, to the model's `train.log`, under
+the same error id as the message the UI shows.
+
 ## Running it safely
 
 ```bash
