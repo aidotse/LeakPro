@@ -36,8 +36,21 @@ Sink = Callable[[str], None]
 _local = threading.local()
 
 
+#: A partial line longer than this is sent to the sink without waiting for its newline.
+MAX_PARTIAL_CHARS = 64 * 1024
+
+
 def set_sink(sink: Optional[Sink]) -> None:
-    """Route this thread's stdout to ``sink`` (one call per non-empty line); ``None`` stops routing."""
+    """Route this thread's stdout to ``sink`` (one call per non-empty line); ``None`` stops routing.
+
+    A partial line still buffered for the previous sink (output without a trailing newline) is
+    sent to that sink first.
+    """
+    previous = current_sink()
+    rest = getattr(_local, "partial", "")
+    _local.partial = ""
+    if previous is not None and rest.strip():
+        previous(rest.strip())
     _local.sink = sink
 
 
@@ -47,18 +60,37 @@ def current_sink() -> Optional[Sink]:
 
 
 class ThreadRoutedStream(io.TextIOBase):
-    """A ``sys.stdout`` replacement that sends each thread's writes to that thread's sink."""
+    r"""A ``sys.stdout`` replacement that sends each thread's writes to that thread's sink.
+
+    ``print("a", 1)`` arrives as several ``write`` calls ("a", " ", "1", "\n"), so text is buffered
+    per thread and only complete lines go to the sink. Attributes this class does not define
+    (``buffer``, ``reconfigure``, ``line_buffering``, ...) are those of the original stream.
+    """
 
     def __init__(self, original: io.TextIOBase) -> None:
         super().__init__()
         self.original = original
 
+    def __getattr__(self, name: str) -> object:
+        """Delegate attributes this object does not have to the original stream."""
+        if name == "original":  # not set yet (before __init__ sets it): never recurse
+            raise AttributeError(name)
+        return getattr(self.original, name)
+
     def write(self, s: str) -> int:
-        """Send non-empty lines to the thread's sink, or write through to the original stream."""
+        """Send complete non-empty lines to the thread's sink, or write through to the original stream."""
         sink = current_sink()
         if sink is None:
             return self.original.write(s)
-        for line in s.splitlines():
+        lines = (getattr(_local, "partial", "") + s).splitlines(keepends=True)
+        partial = ""
+        if lines and lines[-1].splitlines()[0] == lines[-1]:  # the last line has no line break yet
+            partial = lines.pop()
+            if len(partial) > MAX_PARTIAL_CHARS:  # never buffer without bound
+                lines.append(partial)
+                partial = ""
+        _local.partial = partial
+        for line in lines:
             line = line.strip()
             if line:
                 sink(line)

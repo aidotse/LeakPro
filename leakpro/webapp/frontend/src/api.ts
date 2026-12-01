@@ -30,11 +30,15 @@ export function clearToken(): void {
  * Every socket gets every line of the job's log. `since` (the `log_seq` returned by /train or
  * /start) starts the stream at that run, so lines of earlier runs (e.g. an old __TRAIN_DONE__)
  * are not replayed; without it the whole buffered history comes first.
+ *
+ * `kind`: an "audit" socket gets __STATUS__ lines and is closed by the server once the job is done
+ * or failed. A "train" socket follows the log only (training never changes the job status), so it
+ * stays open, even on a job whose audit already finished, until the caller closes it.
  */
-export function logsSocketUrl(jobId: string, since?: number | null): string {
+export function logsSocketUrl(jobId: string, since?: number | null, kind: "audit" | "train" = "audit"): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const from = since != null ? `&since=${since}` : "";
-  return `${scheme}://${location.host}/jobs/${jobId}/logs?token=${encodeURIComponent(getToken())}${from}`;
+  return `${scheme}://${location.host}/jobs/${jobId}/logs?token=${encodeURIComponent(getToken())}${from}&kind=${kind}`;
 }
 
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
