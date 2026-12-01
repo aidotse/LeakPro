@@ -49,8 +49,9 @@ jobs:
           pytest --cov=leakpro --cov-report=term-missing:skip-covered --cov-report=xml --cov-report=html leakpro/tests/
           cat ./coverage.xml
 
+      # Runs on PRs too, so a broken coverage-badge shows up before merge.
+      # Only the upload below is limited to main.
       - name: Create coverage badge
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         run: |
           coverage-badge -o coverage.svg -f
 
@@ -60,6 +61,7 @@ jobs:
         with:
           name: coverage-badge
           path: coverage.svg
+          if-no-files-found: error
           retention-days: 7
 
   # Publishes the badge to gh-pages. Runs only on main (push or manual run), gets the only
@@ -75,29 +77,48 @@ jobs:
       group: coverage-badge
       cancel-in-progress: false
     steps:
+      # The artifact goes into its own folder and only the badge file is copied
+      # out of it, so nothing in the artifact (e.g. a .git dir with hooks or
+      # config) can affect the git commands below.
       - name: Download coverage badge
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage-badge
+          path: artifact
 
       - name: Push coverage badge to gh-pages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git init -q badge && cd badge
+          badge="$GITHUB_WORKSPACE/artifact/coverage.svg"
+          if [ ! -f "$badge" ] || [ -L "$badge" ]; then
+            echo "artifact does not contain a regular coverage.svg" >&2
+            exit 1
+          fi
+          repo="$(mktemp -d)"
+          cd "$repo"
+          git init -q
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # Skip if main has moved on, so an older or re-run job cannot
+          # overwrite the badge of a newer commit.
+          main_sha="$(git ls-remote -q origin refs/heads/main | cut -f1)"
+          if [ "$main_sha" != "$GITHUB_SHA" ]; then
+            echo "main is at ${main_sha}, not ${GITHUB_SHA}; skipping badge update"
+            exit 0
+          fi
           # Exit code 2 means gh-pages does not exist yet; any other failure is real.
           status=0
-          git ls-remote -q --exit-code --heads origin gh-pages > /dev/null || status=$?
+          git ls-remote -q --exit-code origin refs/heads/gh-pages > /dev/null || status=$?
           if [ "$status" -eq 0 ]; then
-            git fetch -q --depth 1 origin gh-pages
+            git fetch -q --depth 1 origin refs/heads/gh-pages
             git checkout -q -b gh-pages FETCH_HEAD
           elif [ "$status" -eq 2 ]; then
             git checkout -q --orphan gh-pages
           else
             exit "$status"
           fi
-          cp ../coverage.svg coverage.svg
+          rm -f coverage.svg
+          cp -- "$badge" coverage.svg
           git add coverage.svg
           if git diff --cached --quiet; then
             echo "badge unchanged"
@@ -105,4 +126,4 @@ jobs:
           fi
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -q -m "Update coverage badge for ${GITHUB_SHA}"
-          git push -q origin gh-pages
+          git push -q origin HEAD:refs/heads/gh-pages
