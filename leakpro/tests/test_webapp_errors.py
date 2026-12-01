@@ -209,7 +209,7 @@ class TestEndpointErrors(_WithClient):
         """/sample_data: a read failure is a cleaned 500."""
         job_id = self._new_job()
         self._upload_npz(job_id)
-        monkeypatch.setattr(self.main, "load_dataset", lambda _p: _library_failure())
+        monkeypatch.setattr(self.main, "read_sample", lambda _p, _i: _library_failure())
         res = self.client.get(f"/jobs/{job_id}/sample_data/0", headers=self.auth)
         assert res.status_code == 500
         _assert_client_safe(res.json()["detail"], caplog)

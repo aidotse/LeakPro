@@ -20,6 +20,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from leakpro.schemas import EvalOutput, TrainingOutput
 
@@ -268,7 +269,7 @@ from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json, save_json
 
 from .checker import run_check
-from .dataio import convert_upload, load_dataset
+from .dataio import convert_upload, load_dataset, read_sample
 from . import joblog
 from .joblog import JobLog
 from .security import JOBS_ROOT as SECURITY_JOBS_ROOT
@@ -603,12 +604,12 @@ _UNSUPPORTED_DATA_FORMAT = (
 async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
     job = _get_job(job_id)
     dest = _job_dir(job_id) / f"data{safe_suffix(file.filename)}"
-    save_upload(file.file, dest)
+    await run_in_threadpool(save_upload, file.file, dest)
     # Safe formats (.npz/.parquet/.csv/...) are converted here, at the trust
     # boundary, into a server-generated population .npz. Nothing is ever
     # unpickled; .pkl uploads are rejected by convert_upload.
     try:
-        converted = convert_upload(dest, _job_dir(job_id))
+        converted = await run_in_threadpool(convert_upload, dest, _job_dir(job_id))
     except HTTPException:
         raise
     except Exception as e:
@@ -633,7 +634,7 @@ async def set_data_path(job_id: str, body: dict) -> DataMeta:
     if not path.is_file():
         raise HTTPException(status_code=400, detail="Path is not a file")
     try:
-        converted = convert_upload(path, _job_dir(job_id))
+        converted = await run_in_threadpool(convert_upload, path, _job_dir(job_id))
         if converted is None:
             raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
         path, meta = converted
@@ -653,7 +654,7 @@ async def upload_dataset_handler(job_id: str, file: UploadFile) -> dict:
     """Upload a custom dataset_handler.py defining UserDataset."""
     _get_job(job_id)
     dest = _job_dir(job_id) / "dataset_handler.py"
-    save_upload(file.file, dest)
+    await run_in_threadpool(save_upload, file.file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -667,7 +668,7 @@ async def set_dataset_handler_path(job_id: str, body: dict) -> dict:
     if not path.suffix == ".py":
         raise HTTPException(status_code=400, detail="Path must point to a .py file")
     dest = _job_dir(job_id) / "dataset_handler.py"
-    safe_copy(path, dest)
+    await run_in_threadpool(safe_copy, path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -691,7 +692,7 @@ async def set_handler_config(job_id: str, config: HandlerConfig) -> dict:
 async def upload_arch(job_id: str, file: UploadFile) -> dict:
     _get_job(job_id)
     dest = _job_dir(job_id) / "arch.py"
-    save_upload(file.file, dest)
+    await run_in_threadpool(save_upload, file.file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -703,7 +704,7 @@ async def set_arch_path(job_id: str, body: dict) -> dict:
         raise HTTPException(status_code=400, detail="Path does not exist")
     # Copy into job dir
     dest = _job_dir(job_id) / "arch.py"
-    safe_copy(path, dest)
+    await run_in_threadpool(safe_copy, path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -711,7 +712,7 @@ async def set_arch_path(job_id: str, body: dict) -> dict:
 async def upload_handler(job_id: str, file: UploadFile) -> dict:
     _get_job(job_id)
     dest = _job_dir(job_id) / "handler.py"
-    save_upload(file.file, dest)
+    await run_in_threadpool(save_upload, file.file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -722,7 +723,7 @@ async def set_handler_path(job_id: str, body: dict) -> dict:
     if not path.exists():
         raise HTTPException(status_code=400, detail="Path does not exist")
     dest = _job_dir(job_id) / "handler.py"
-    safe_copy(path, dest)
+    await run_in_threadpool(safe_copy, path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -748,7 +749,7 @@ async def upload_weights(job_id: str, model_name: str, file: UploadFile) -> dict
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_MODEL_FILE
-    save_upload(file.file, dest)
+    await run_in_threadpool(save_upload, file.file, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -758,7 +759,7 @@ async def upload_model_metadata(job_id: str, model_name: str, file: UploadFile) 
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_METADATA_FILE
-    save_upload(file.file, dest)
+    await run_in_threadpool(save_upload, file.file, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -773,7 +774,7 @@ async def set_model_metadata_path(job_id: str, body: dict) -> dict:
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_METADATA_FILE
-    safe_copy(path, dest)
+    await run_in_threadpool(safe_copy, path, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -792,7 +793,7 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
                 "error": "The metadata file is not valid JSON. Upload model_metadata.json (LeakPro no longer "
                          "reads model_metadata.pkl; see MIGRATING_FROM_PICKLE.md)."}
     try:
-        load_json(meta_path, MIAMetaDataSchema)
+        await run_in_threadpool(load_json, meta_path, MIAMetaDataSchema)  # up to the upload cap in size
         return {"ok": True, "present_fields": required, "missing_fields": [], "invalid_fields": []}
     except UnicodeDecodeError:
         # Binary content, e.g. an old pickled model_metadata.pkl: not even text.
@@ -836,7 +837,7 @@ async def set_weights_path(job_id: str, body: dict) -> dict:
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_MODEL_FILE
-    safe_copy(path, dest)
+    await run_in_threadpool(safe_copy, path, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -857,7 +858,9 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
         raise HTTPException(status_code=400, detail="No architecture file found. Please upload arch.py or provide a server path before validating.")
 
     data_path_str = job.get("data_path")
-    result = run_check(
+    # The check runs a subprocess for up to 60 s: in a worker thread, so the API stays responsive.
+    result = await run_in_threadpool(
+        run_check,
         arch_path=arch_path,
         weights_path=weights_path if weights_path.exists() else None,
         data_shape=data_shape,
@@ -870,7 +873,8 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
         _train_acc, _test_acc = None, None
         try:
             # Plain JSON (F-03: this used to unpickle the uploaded file in the server process).
-            _meta = load_json(job_dir / "models" / model_name / TARGET_METADATA_FILE, MIAMetaDataSchema)
+            _meta = await run_in_threadpool(
+                load_json, job_dir / "models" / model_name / TARGET_METADATA_FILE, MIAMetaDataSchema)
             _train_acc = float(_meta.train_result.accuracy)
             _test_acc = float(_meta.test_result.accuracy)
         except Exception:  # noqa: BLE001 - missing or invalid metadata just leaves the accuracies unknown
@@ -1437,7 +1441,9 @@ async def get_results(job_id: str) -> dict:
     for r in results:
         r["job_id"] = job_id
     # The measured blocks go on copies: they are derived, so they are never persisted with the job.
-    return {"job_id": job_id, "results": [{**r, "measured": _measured_blocks(r)} for r in results]}
+    # Computing them walks every attack's ROC data: in a worker thread, not on the event loop.
+    measured = await run_in_threadpool(lambda: [_measured_blocks(r) for r in results])
+    return {"job_id": job_id, "results": [{**r, "measured": m} for r, m in zip(results, measured)]}
 
 
 @app.post("/jobs/{job_id}/risk", response_model=RiskResponse)
@@ -1459,98 +1465,112 @@ async def assess_job_risk(job_id: str, req: RiskRequest) -> RiskResponse:
 
     assessments: dict[str, dict] = {}
     unassessable: dict[str, str] = {}
-    for model in job.get("results", []):
-        name = model.get("model_name", "?")
-        if req.model_name is not None and name != req.model_name:
-            continue
-        results = [result_from_mapping(a) for a in model.get("attacks", [])]
-        if not results:
-            unassessable[name] = "no attack results"
-            continue
-        try:
-            assessment = assess_risk(
-                results,
-                profile,
-                num_train=model.get("num_train"),
-                train_test_gap=_train_test_gap(model),
-                dp_epsilon=model.get("target_epsilon"),
-                strict=False,
-            )
-            assessments[name] = assessment.model_dump()
-        except Exception as e:  # noqa: BLE001 - surfaced per model rather than failing the request
-            unassessable[name] = client_error(e, "Cannot assess risk", _job_dir(job_id))
+    models = list(job.get("results", []))
 
+    def assess_all() -> None:
+        # Pure computation over the stored results: runs in a worker thread, off the event loop.
+        for model in models:
+            name = model.get("model_name", "?")
+            if req.model_name is not None and name != req.model_name:
+                continue
+            results = [result_from_mapping(a) for a in model.get("attacks", [])]
+            if not results:
+                unassessable[name] = "no attack results"
+                continue
+            try:
+                assessment = assess_risk(
+                    results,
+                    profile,
+                    num_train=model.get("num_train"),
+                    train_test_gap=_train_test_gap(model),
+                    dp_epsilon=model.get("target_epsilon"),
+                    strict=False,
+                )
+                assessments[name] = assessment.model_dump()
+            except Exception as e:  # noqa: BLE001 - surfaced per model rather than failing the request
+                unassessable[name] = client_error(e, "Cannot assess risk", _job_dir(job_id))
+
+    await run_in_threadpool(assess_all)
     if not assessments and not unassessable:
         raise HTTPException(status_code=404, detail="No models found for this job")
     return RiskResponse(job_id=job_id, assessments=assessments, unassessable=unassessable)
 
 
-@app.get("/jobs/{job_id}/sample_data/{index}")
-async def get_sample_data(job_id: str, index: int):
-    """Return tabular feature values for a single sample as JSON."""
-    import torch
-    import numpy as np
-    job = _get_job(job_id)
-    data_path = job.get("data_path")
+def _sample_path(job_id: str) -> Path:
+    """The job's dataset file, or 404."""
+    data_path = _get_job(job_id).get("data_path")
     if not data_path or not Path(data_path).exists():
         raise HTTPException(status_code=404, detail="Dataset not found")
+    return Path(data_path)
+
+
+async def _read_sample_or_404(job_id: str, render: Any) -> Any:
+    """Run ``render`` (which reads one row with read_sample) in a worker thread; bad index -> 404."""
     try:
-        dataset = load_dataset(Path(data_path))
-        row = dataset.data[index]
-        if isinstance(row, torch.Tensor):
-            row = row.tolist()
-        else:
-            row = np.asarray(row, dtype=float).tolist()
-        label = dataset.targets[index]
-        if hasattr(label, "item"):
-            label = label.item()
-        feature_names = getattr(dataset, "feature_names", None)
-        if feature_names is not None and not isinstance(feature_names, list):
-            feature_names = list(feature_names)
-        return {"index": index, "label": int(label), "features": row,
-                "feature_names": feature_names}
+        return await run_in_threadpool(render)
+    except IndexError as e:
+        raise HTTPException(status_code=404, detail=f"No such sample: {e}") from e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500,
                             detail=client_error(e, "Cannot read sample", _job_dir(job_id))) from e
 
 
+@app.get("/jobs/{job_id}/sample_data/{index}")
+async def get_sample_data(job_id: str, index: int):
+    """Return tabular feature values for a single sample as JSON.
+
+    Reads only that row (memory-mapped), in a worker thread, never the whole dataset.
+    """
+    data_path = _sample_path(job_id)
+
+    def render() -> dict:
+        import numpy as np
+        import torch
+
+        row, label, feature_names = read_sample(data_path, index)
+        row = row.tolist() if isinstance(row, torch.Tensor) else np.asarray(row, dtype=float).tolist()
+        if hasattr(label, "item"):
+            label = label.item()
+        if feature_names is not None and not isinstance(feature_names, list):
+            feature_names = list(feature_names)
+        return {"index": index, "label": int(label), "features": row, "feature_names": feature_names}
+
+    return await _read_sample_or_404(job_id, render)
+
+
 @app.get("/jobs/{job_id}/sample_image/{index}")
 async def get_sample_image(job_id: str, index: int):
-    """Return a single sample image from the job's dataset as PNG."""
-    import io
-    import numpy as np
-    from PIL import Image
+    """Return a single sample image from the job's dataset as PNG.
+
+    Reads only that row (memory-mapped) and encodes it in a worker thread.
+    """
     from fastapi.responses import Response
 
-    job = _get_job(job_id)
-    data_path = job.get("data_path")
-    if not data_path or not Path(data_path).exists():
-        raise HTTPException(status_code=404, detail="Dataset not found")
+    data_path = _sample_path(job_id)
 
-    dataset = load_dataset(Path(data_path))
+    def render() -> bytes:
+        import io
 
-    try:
-        img = dataset.data[index]
+        import numpy as np
         import torch
-        if isinstance(img, torch.Tensor):
-            img = img.numpy()
-    except Exception:
-        try:
-            img = dataset.x[index]
-        except Exception:
-            raise HTTPException(status_code=404, detail=f"Cannot read sample at index {index}")
+        from PIL import Image
 
-    if img.dtype != np.uint8:
-        img = (np.array(img, dtype=np.float32) * 255).clip(0, 255).astype(np.uint8)
-    # C×H×W → H×W×C
-    if img.ndim == 3 and img.shape[0] in (1, 3, 4) and img.shape[1] > 4:
-        img = img.transpose(1, 2, 0)
-    if img.ndim == 3 and img.shape[2] == 1:
-        img = img[:, :, 0]
+        img, _, _ = read_sample(data_path, index)
+        img = img.numpy() if isinstance(img, torch.Tensor) else np.asarray(img)
+        if img.dtype != np.uint8:
+            img = (np.array(img, dtype=np.float32) * 255).clip(0, 255).astype(np.uint8)
+        # C×H×W → H×W×C
+        if img.ndim == 3 and img.shape[0] in (1, 3, 4) and img.shape[1] > 4:
+            img = img.transpose(1, 2, 0)
+        if img.ndim == 3 and img.shape[2] == 1:
+            img = img[:, :, 0]
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, format="PNG")
+        return buf.getvalue()
 
-    buf = io.BytesIO()
-    Image.fromarray(img).save(buf, format="PNG")
-    return Response(content=buf.getvalue(), media_type="image/png")
+    return Response(content=await _read_sample_or_404(job_id, render), media_type="image/png")
 
 
 # ---------------------------------------------------------------------------

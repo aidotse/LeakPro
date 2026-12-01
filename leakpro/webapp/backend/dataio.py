@@ -34,6 +34,7 @@ from leakpro.utils.safe_io import (
     is_legacy_pickle_path,
     load_json,
     load_population,
+    read_population_rows,
     save_json,
     save_population,
 )
@@ -124,6 +125,21 @@ def load_dataset(path: Path) -> ArrayDataset:
     if meta_path.exists():
         params["feature_names"] = load_json(meta_path).get("feature_names")
     return ArrayDataset(data=population.data, targets=population.targets, **params)
+
+
+def read_sample(path: Path, index: int) -> tuple[Any, Any, Optional[list]]:
+    """One raw sample ``(data_row, label, feature_names)`` of a job's dataset, without loading it all.
+
+    The row is memory-mapped out of the population (:func:`leakpro.utils.safe_io.read_population_rows`),
+    so the sample endpoints stay cheap however large the dataset is. Raises ``IndexError`` unless
+    ``0 <= index < n_samples``. ``feature_names`` comes from the same places as in :func:`load_dataset`.
+    """
+    data, target, params = read_population_rows(path, index)
+    feature_names = params.get("feature_names")
+    meta_path = _meta_path(Path(path))
+    if meta_path.exists():
+        feature_names = load_json(meta_path).get("feature_names")
+    return data, target, feature_names
 
 
 def _from_npz(path: Path) -> tuple[Any, Any, dict]:
