@@ -18,9 +18,19 @@ yet (F-20).
 
 Configuration (all optional, read from the environment at import time):
 
+``LEAKPRO_WEBAPP_TOKEN_FILE``
+    Path of a file holding the bearer token (surrounding whitespace is
+    ignored), e.g. a Docker secret at ``/run/secrets/...``. Takes precedence
+    over ``LEAKPRO_WEBAPP_TOKEN``. An unreadable or empty file stops the
+    backend at startup.
 ``LEAKPRO_WEBAPP_TOKEN``
-    Bearer token required on every API request. If unset, a random token is
-    generated at startup and printed to the server log.
+    Bearer token required on every API request. If neither this nor the token
+    file is set, a random token is generated at startup and printed to the
+    server log. Prefer the token file: environment variables show up in
+    ``docker inspect`` and process listings.
+
+All ``LEAKPRO_WEBAPP_*`` variables are removed from the process environment
+once they have been read, so subprocesses never inherit the token.
 ``LEAKPRO_WEBAPP_ORIGINS``
     Comma-separated CORS/WebSocket origin allowlist. Default: localhost and
     127.0.0.1 on ports 5173 (Vite dev server) and 8000 (backend-served SPA).
@@ -80,11 +90,31 @@ from fastapi import HTTPException
 
 _REPO_ROOT = Path(__file__).parents[3]
 
-#: True when no token was configured and we generated one for this process.
-TOKEN_WAS_GENERATED = not os.environ.get("LEAKPRO_WEBAPP_TOKEN")
 
-#: Bearer token required by every API request.
-API_TOKEN = os.environ.get("LEAKPRO_WEBAPP_TOKEN") or secrets.token_urlsafe(32)
+def _read_token() -> tuple[str, bool]:
+    """``(token, generated)``: LEAKPRO_WEBAPP_TOKEN_FILE, else LEAKPRO_WEBAPP_TOKEN, else a random token.
+
+    A configured token file that cannot be read, or is empty, stops the backend at startup rather
+    than silently falling back to another token.
+    """
+    token_file = os.environ.get("LEAKPRO_WEBAPP_TOKEN_FILE", "").strip()
+    if token_file:
+        try:
+            token = Path(token_file).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as e:
+            reason = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
+            raise RuntimeError(f"LEAKPRO_WEBAPP_TOKEN_FILE: cannot read {token_file!r}: {reason}") from None
+        if not token:
+            raise RuntimeError(f"LEAKPRO_WEBAPP_TOKEN_FILE: {token_file!r} is empty")
+        return token, False
+    token = os.environ.get("LEAKPRO_WEBAPP_TOKEN", "")
+    if token:
+        return token, False
+    return secrets.token_urlsafe(32), True
+
+
+#: Bearer token required by every API request; TOKEN_WAS_GENERATED when none was configured.
+API_TOKEN, TOKEN_WAS_GENERATED = _read_token()
 
 
 def _csv_env(name: str, default: Iterable[str]) -> list[str]:
@@ -161,6 +191,22 @@ JOB_TTL_DAYS = _float_env("LEAKPRO_WEBAPP_JOB_TTL_DAYS", 0, minimum=0)
 
 #: Slack on top of MAX_UPLOAD_BYTES for the multipart framing around the file.
 MULTIPART_OVERHEAD = 1024 * 1024
+
+
+def _scrub_environment() -> None:
+    """Remove every LEAKPRO_WEBAPP_* variable (the token among them) from this process's environment.
+
+    Everything above has read its setting by now. Child processes (the /check subprocess, anything
+    uploaded code starts) then never inherit the token. This does not cover
+    ``/proc/<pid>/environ``, which keeps the values the process started with, nor code running
+    inside this process (uploaded arch.py / handler.py can still read ``API_TOKEN``): only a
+    sandboxed process per job fixes that (F-20).
+    """
+    for key in [k for k in os.environ if k.upper().startswith("LEAKPRO_WEBAPP_")]:
+        del os.environ[key]
+
+
+_scrub_environment()
 
 #: The only paths served without authentication: the static SPA shell and its
 #: build assets. Everything else requires the bearer token, so a route added

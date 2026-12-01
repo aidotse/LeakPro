@@ -5,16 +5,32 @@ services:
     build:
       context: ../../          # repo root (needs leakpro/ package)
       dockerfile: leakpro/webapp/Dockerfile.backend
-    # Bound to the loopback interface: this backend loads user pickles and runs
-    # user-supplied Python by design, so it must not be reachable off-host.
+    # Bound to the loopback interface: this backend runs user-supplied Python
+    # (arch.py, handler.py) by design, so it must not be reachable off-host.
     ports:
       - "127.0.0.1:8000:8000"
+    # Hardening. The image runs as the unprivileged user 10001; the root
+    # filesystem (including the code in /app) is read-only, and only the jobs
+    # and cache volumes and /tmp are writable. This limits what uploaded code
+    # can do to the container; it does not isolate jobs from each other (see
+    # SECURITY.md).
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g
     volumes:
       - leakpro_jobs:/data/jobs
+      - leakpro_cache:/data/cache
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 512
+    mem_limit: ${LEAKPRO_WEBAPP_MEM_LIMIT:-16g}
     environment:
       - PYTHONUNBUFFERED=1
-      - LEAKPRO_WEBAPP_JOBS_DIR=/data/jobs
-      # Set a fixed token to pin it; otherwise one is generated and logged.
+      # Optional. An environment variable shows up in `docker inspect`; prefer
+      # the Docker secret in docker-compose.secret.yml. If neither is set, a
+      # token is generated and printed to the log (`docker compose logs backend`).
       - LEAKPRO_WEBAPP_TOKEN=${LEAKPRO_WEBAPP_TOKEN:-}
     restart: unless-stopped
 
@@ -30,3 +46,4 @@ services:
 
 volumes:
   leakpro_jobs:
+  leakpro_cache:

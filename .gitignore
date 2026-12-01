@@ -181,6 +181,9 @@ env.yml
 
 # Webapp runtime
 webapp_jobs/
+webapp_cache/
+# Docker secret with the webapp token (see leakpro/webapp/docker-compose.secret.yml)
+leakpro/webapp/secrets/
 
 # Webapp upload helpers + local datasets (not part of the library; like webapp_celebA_files / webapp_cifar_files)
 webapp_los_files/

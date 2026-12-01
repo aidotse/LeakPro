@@ -1,9 +1,17 @@
-"""Model compatibility check — runs user-uploaded arch.py in a subprocess."""
+"""Model compatibility check: runs the uploaded arch.py in a separate subprocess.
+
+Not a sandbox (see :func:`run_check`): a timeout plus a process-group kill, and an environment
+without the webapp's settings or credentials.
+"""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
+import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -179,13 +187,63 @@ except Exception as _e:
 """)
 
 
+#: Wall-clock limit for one compatibility check, in seconds.
+CHECK_TIMEOUT_S = 60
+
+# Environment variables never passed to the check subprocess: the webapp's own settings (the token
+# among them) and anything that looks like a credential. Case-insensitive.
+_SECRET_ENV = re.compile(r"^LEAKPRO_WEBAPP_|TOKEN|SECRET|PASSWORD|_KEY$|^AWS_", re.IGNORECASE)
+
+
+def _child_env() -> dict[str, str]:
+    """This process's environment minus webapp settings and credentials (PATH, HOME, CUDA_* stay)."""
+    return {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """SIGKILL the subprocess's whole process group, so processes it spawned die with it."""
+    if hasattr(os, "killpg"):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:  # pragma: no cover - no process groups on Windows
+        proc.kill()
+
+
+def _communicate(proc: subprocess.Popen) -> tuple[str, str]:
+    """Wait for the check, then kill its process group, so no process it started outlives it.
+
+    Raises ``subprocess.TimeoutExpired`` after CHECK_TIMEOUT_S, once the group is killed and reaped.
+    """
+    try:
+        return proc.communicate(timeout=CHECK_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # A process that left the group (setsid) still holds the pipes: stop waiting for it.
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            proc.wait(timeout=5)
+        raise
+    finally:
+        _kill_group(proc)  # leftovers of a check that finished normally
+
+
 def run_check(
     arch_path: Path,
     weights_path: Path | None,
     data_shape: list[int],
     data_path: Path | None = None,
 ) -> CompatResult:
-    """Run compat check in an isolated subprocess. Returns CompatResult."""
+    """Run the compatibility check in a separate subprocess and return its result.
+
+    The subprocess runs the uploaded ``arch.py``. It is **not a sandbox**: it runs as the same user
+    with the same file system and network access. What it does provide: its own process group
+    (killed as a whole after CHECK_TIMEOUT_S, and after the check ends, so processes ``arch.py``
+    starts do not linger), and an environment without the webapp's settings or other credentials.
+    """
     job_dir = Path(arch_path).parent
     runner = job_dir / "_leakpro_check_runner.py"
     runner.write_text(_RUNNER_SCRIPT)
@@ -199,19 +257,22 @@ def run_check(
         str(job_dir),
     ]
     try:
-        result = subprocess.run(  # noqa: S603
+        proc = subprocess.Popen(  # noqa: S603
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=60,
+            env=_child_env(),
+            start_new_session=True,  # own process group, so the whole tree can be killed
         )
-        raw = result.stdout.strip()
+        stdout, stderr = _communicate(proc)
+        raw = stdout.strip()
         data = json.loads(raw) if raw else None
         if data is None or not data.get("ok") or data.get("sample_error"):
             # The subprocess's stderr holds the full traceback: server log only, tied to the client
             # message by the error id.
             eid = new_error_id()
-            logger.error("Compatibility check failed (error id %s); subprocess stderr:\n%s", eid, result.stderr)
+            logger.error("Compatibility check failed (error id %s); subprocess stderr:\n%s", eid, stderr)
             if data is None:
                 return CompatResult(ok=False, error=f"The compatibility check produced no result (error id {eid})")
             for key in ("error", "sample_error"):
@@ -219,7 +280,7 @@ def run_check(
                     data[key] = f"{data[key]} (error id {eid})"
         return CompatResult(**data)
     except subprocess.TimeoutExpired:
-        return CompatResult(ok=False, error="Compatibility check timed out (>60s)")
+        return CompatResult(ok=False, error=f"Compatibility check timed out (>{CHECK_TIMEOUT_S}s)")
     except Exception as e:
         return CompatResult(ok=False, error=client_error(e, "Compatibility check failed", job_dir))
     finally:

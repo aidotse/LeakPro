@@ -18,7 +18,7 @@ people need to be kept apart, run one backend (with its own token and jobs direc
 ### Local (development)
 
 ```bash
-pip install -e ".[webapp]"
+pip install -e ".[mia,webapp]"
 
 # Backend on loopback. Pin a token, or one is generated and printed at startup.
 export LEAKPRO_WEBAPP_TOKEN="$(python -c 'import secrets;print(secrets.token_urlsafe(32))')"
@@ -34,22 +34,63 @@ The UI asks for the token once and keeps it in the browser's `localStorage`.
 
 ```bash
 cd leakpro/webapp
-LEAKPRO_WEBAPP_TOKEN=... docker compose up --build    # UI on http://127.0.0.1:5173
+docker compose up --build              # UI on http://127.0.0.1:5173
+docker compose logs backend            # shows the generated token
 ```
 
 Both services are published on `127.0.0.1` only.
 
+**Token as a Docker secret (recommended).** An environment variable (`LEAKPRO_WEBAPP_TOKEN`) shows
+up in `docker inspect`. Instead, put the token in a file and add `docker-compose.secret.yml`, which
+mounts it as a secret and points `LEAKPRO_WEBAPP_TOKEN_FILE` at it:
+
+```bash
+cd leakpro/webapp
+mkdir -p secrets && chmod 700 secrets
+python -c 'import secrets; print(secrets.token_urlsafe(32))' > secrets/webapp_token
+chmod 644 secrets/webapp_token   # readable by the container user (uid 10001); the 700 dir keeps others out
+docker compose -f docker-compose.yml -f docker-compose.secret.yml up --build
+```
+
+`secrets/` is excluded from git and from the image build.
+
+**Plain `docker run`.** Publish the port on loopback: `-p 127.0.0.1:8000:8000`. With
+`-p 8000:8000` Docker listens on every interface of the host.
+
+**What the container hardening does.** The backend runs as the unprivileged user `leakpro` (uid
+10001). The code in `/app` belongs to root and the root filesystem is read-only, so uploaded code
+cannot modify the backend; only the jobs volume (`/data/jobs`), the cache volume (`/data/cache`) and
+`/tmp` are writable. Compose also drops all capabilities, sets `no-new-privileges` and limits
+processes (`pids_limit: 512`) and memory (`LEAKPRO_WEBAPP_MEM_LIMIT`, default `16g`). The image has
+a health check and installs only the production dependencies (`.[mia,webapp]`).
+
+**What it does not do.** Uploaded `arch.py` / `handler.py` still run inside the backend process,
+so they can read the token and every job, and they have network access. Isolating them needs one
+sandboxed process per job, which is not built yet (see [SECURITY.md](SECURITY.md)).
+
+**Upgrading an existing deployment.** Earlier images ran as root, so an existing `leakpro_jobs`
+volume holds root-owned files the new user cannot write. Give them to uid 10001 once (the service
+drops all capabilities, so the one-off container adds back only `CHOWN`):
+
+```bash
+docker compose run --rm --user root --cap-add CHOWN --entrypoint chown backend -R 10001:10001 /data/jobs
+```
+
 ## Configuration
 
-All settings are environment variables read when the backend starts.
+All settings are environment variables read when the backend starts. Once read, every
+`LEAKPRO_WEBAPP_*` variable is removed from the backend's environment, so processes it starts (such
+as the compatibility check) never inherit the token. The image sets `LEAKPRO_WEBAPP_JOBS_DIR=/data/jobs`,
+`LEAKPRO_WEBAPP_CACHE_DIR=/data/cache` and `LEAKPRO_WEBAPP_DATA_ROOTS=/app/examples`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LEAKPRO_WEBAPP_TOKEN` | generated, printed at startup | Bearer token for every API request. |
+| `LEAKPRO_WEBAPP_TOKEN_FILE` | unset | File holding the bearer token (e.g. a Docker secret); takes precedence over `LEAKPRO_WEBAPP_TOKEN`. A missing, unreadable or empty file stops the backend at startup. |
+| `LEAKPRO_WEBAPP_TOKEN` | generated, printed at startup | Bearer token for every API request. Visible in `docker inspect` and process listings; prefer the token file. |
 | `LEAKPRO_WEBAPP_ORIGINS` | `localhost`/`127.0.0.1` on ports 5173 and 8000 | Comma-separated CORS and WebSocket origin allowlist. |
 | `LEAKPRO_WEBAPP_DATA_ROOTS` | `<repo>/examples` | Comma-separated directories the server-side `*-path` endpoints ("path on the server" in the UI) may read from. The jobs directory, the upload spool and the cache directory are always refused, even inside a data root. |
 | `LEAKPRO_WEBAPP_JOBS_DIR` | `<repo>/webapp_jobs` | Where jobs (uploads, models, results) are stored. |
-| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` | Runtime downloads and caches, kept out of the source tree. |
+| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` (`/data/cache` in the image) | Runtime downloads and caches, kept out of the source tree (e.g. the built-in CIFAR-10 dataset, in `cifar/`). |
 | `LEAKPRO_WEBAPP_LOG_LINES` | `5000` | Lines of each job's log kept in memory for the live log view. |
 | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap, enforced while the upload is received (`413`). |
 | `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. |

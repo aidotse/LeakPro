@@ -278,6 +278,7 @@ from .security import JOBS_ROOT as SECURITY_JOBS_ROOT
 from .security import (
     ALLOWED_ORIGINS,
     AUDIT_WORKERS,
+    CACHE_DIR,
     JOB_TTL_DAYS,
     LOG_LINES,
     MAX_QUEUED,
@@ -1076,6 +1077,7 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             log_q.file = _train_log_file
 
             # ── Load CIFAR dataset & model, run training ────────────────────
+            # Read-only import path for the CIFAR example; nothing is written under the source tree.
             cifar_dir = leakpro_root / "examples" / "mia" / "cifar"
             if str(cifar_dir) not in _sys.path:
                 _sys.path.insert(0, str(cifar_dir))
@@ -1089,17 +1091,20 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             import inspect
 
             # Load dataset, apply f_train fraction
-            data_path = Path(job.get("data_path", ""))
-            if data_path.exists():
-                dataset = load_dataset(data_path)
+            data_path_str = job.get("data_path")
+            if data_path_str and Path(data_path_str).exists():
+                dataset = load_dataset(Path(data_path_str))
                 if not isinstance(dataset, torch.utils.data.Dataset):
                     raise ValueError(f"Loaded object is not a Dataset: {type(dataset)}")
             else:
-                # Fallback: download CIFAR-10
+                # Fallback: download CIFAR-10 into the cache dir (LEAKPRO_WEBAPP_CACHE_DIR), never into
+                # the source tree, which is read-only in the container.
                 import torchvision
                 import torchvision.transforms as T
+                cifar_cache = CACHE_DIR / "cifar"
+                cifar_cache.mkdir(parents=True, exist_ok=True)
                 transform = T.Compose([T.ToTensor(), T.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))])
-                dataset = torchvision.datasets.CIFAR10(root=str(cifar_dir / "data"), train=True, download=True, transform=transform)
+                dataset = torchvision.datasets.CIFAR10(root=str(cifar_cache), train=True, download=True, transform=transform)
 
             # Split dataset into non-overlapping train and test subsets
             import random as _random
