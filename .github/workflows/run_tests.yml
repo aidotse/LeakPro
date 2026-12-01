@@ -7,18 +7,25 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default. Only the badge job below gets write access, and it
+# never runs code from the repository.
+permissions:
+  contents: read
+
 jobs:
   code-checks-and-tests:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: 3.11
-      
+
       - name: Install dependencies from pyproject.toml
         run: |
           python -m pip install --upgrade pip
@@ -41,27 +48,45 @@ jobs:
         run: |
           pytest --cov=leakpro --cov-report=term-missing:skip-covered --cov-report=xml --cov-report=html leakpro/tests/
           cat ./coverage.xml
-      
-      - name: Check if running in a fork
-        id: check_fork
+
+      - name: Create coverage badge
         run: |
-          if [ "${{ github.event.pull_request.head.repo.fork }}" == "true" ]; then
-            echo "Skipping coverage badge generation because this is a forked PR."
-            echo "is_fork=true" >> $GITHUB_ENV
-          else
-            echo "is_fork=false" >> $GITHUB_ENV
-          fi
-      
-      - name: Create Coverage Badge
-        if: env.is_fork == 'false'
-        run: |
-          mkdir -p badges
-          coverage-badge -o badges/coverage.svg -f
-      
-      - name: Deploy Coverage Badge to GitHub Pages
-        if: env.is_fork == 'false'
-        uses: JamesIves/github-pages-deploy-action@v4
+          coverage-badge -o coverage.svg -f
+
+      - name: Upload coverage badge
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: gh-pages
-          folder: badges
+          name: coverage-badge
+          path: coverage.svg
+          retention-days: 7
+
+  # Publishes the badge to gh-pages. Runs only for pushes to main, gets the only
+  # write-capable token in this workflow, and does not check out or run any
+  # repository code: it pushes the single badge file with plain git.
+  badge:
+    needs: code-checks-and-tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: coverage-badge
+      cancel-in-progress: false
+    steps:
+      - name: Download coverage badge
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-badge
+
+      - name: Push coverage badge to gh-pages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git init -q badge && cd badge
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin gh-pages && git checkout -q -b gh-pages FETCH_HEAD || git checkout -q --orphan gh-pages
+          cp ../coverage.svg coverage.svg
+          git add coverage.svg
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Update coverage badge for ${GITHUB_SHA}" || { echo "badge unchanged"; exit 0; }
+          git push -q origin gh-pages
