@@ -5,7 +5,10 @@
 """Main class for LeakPro."""
 
 import inspect
+import threading
 import types
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -14,6 +17,7 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 
 from leakpro.attacks.attack_scheduler import AttackScheduler
+from leakpro.attacks.mia_attacks.attack_factory_mia import AttackFactoryMIA
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
 from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL_FILE, MIAHandler
 from leakpro.input_handler.minv_handler import MINVHandler
@@ -24,6 +28,25 @@ from leakpro.utils.conversion import dataloader_to_config, get_model_init_params
 from leakpro.utils.import_helper import Any, Self, Union
 from leakpro.utils.logger import add_file_handler, logger
 from leakpro.utils.safe_io import save_json, save_state_dict
+
+#: Held while attacks are created (which re-initialises the process-wide shadow/distillation model
+#: handlers) and while an audit runs. Concurrent audits in one process would silently share those
+#: handlers, their storage paths and models, so a second one fails instead of waiting.
+_AUDIT_LOCK = threading.Lock()
+
+
+@contextmanager
+def _exclusive_audit() -> Iterator[None]:
+    if not _AUDIT_LOCK.acquire(blocking=False):
+        raise RuntimeError(
+            "Another LeakPro audit is already running in this process. Audits share process-wide state; "
+            "run them one after another or in separate processes."
+        )
+    try:
+        yield
+    finally:
+        _AUDIT_LOCK.release()
+
 
 modality_extensions = {"tabular": None,
                        "image":ImageAugmentor,
@@ -72,9 +95,13 @@ class LeakPro:
         log_path = f"{configs.audit.output_dir}/{logger.name}.log"
         add_file_handler(logger, log_path)
 
-        # Initialize handler and attack scheduler
+        # Initialize handler and attack scheduler. Creating the attacks (re)initialises the
+        # process-wide shadow/distillation model handlers, so it must not happen while another
+        # audit runs.
         self.handler = self.setup_handler(user_input_handler, configs, model_handler)
-        self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
+        with _exclusive_audit():
+            self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
+            self._handlers_generation = AttackFactoryMIA.handlers_generation
 
     def setup_handler(self:Self, user_input_handler:AbstractInputHandler, configs:dict,
                       model_handler:AbstractInputHandler = None) -> None:
@@ -195,16 +222,27 @@ class LeakPro:
         return path
 
     def run_audit(self:Self, create_pdf: bool = False, use_optuna: bool = False) -> list[Any]:
-        """Run the audit."""
+        """Run the audit.
 
-        audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
-        results = [entry["result_object"] for entry in audit_results]
+        Audits share process-wide state (the shadow and distillation model handlers), so only one
+        audit runs at a time in a process: a second concurrent call raises ``RuntimeError``, as
+        does running an audit whose handlers were replaced by a ``LeakPro`` object created later.
+        """
+        with _exclusive_audit():
+            if AttackFactoryMIA.handlers_generation != self._handlers_generation:
+                raise RuntimeError(
+                    "Another LeakPro object was created after this one and replaced the shadow/distillation "
+                    "model handlers this audit would use. Create the LeakPro object again right before "
+                    "calling run_audit(), or run the audits in separate processes."
+                )
+            audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
+            results = [entry["result_object"] for entry in audit_results]
 
-        if create_pdf:
-            logger.info("Creating PDF report")
-            report_handler = ReportHandler(results=results, report_dir=self.report_dir)
-            # Create the report by compiling the latex text
-            report_handler.create_report()
+            if create_pdf:
+                logger.info("Creating PDF report")
+                report_handler = ReportHandler(results=results, report_dir=self.report_dir)
+                # Create the report by compiling the latex text
+                report_handler.create_report()
 
         logger.info("Auditing completed")
         return results

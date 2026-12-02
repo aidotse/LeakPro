@@ -30,7 +30,7 @@ in formats that cannot run code (see below). Nothing in the backend uses
 | Upload size cap, enforced while the body is received (after authentication) | 2048 MB | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` |
 | Free disk space kept by uploads and copies (`507` otherwise) | 5 GB | `LEAKPRO_WEBAPP_MIN_FREE_GB` |
 | Automatic deletion of old jobs | off | `LEAKPRO_WEBAPP_JOB_TTL_DAYS` |
-| Concurrent audits | 1 (values > 1 unsafe until jobs run in separate processes) | `LEAKPRO_WEBAPP_AUDIT_WORKERS` |
+| Concurrent audits | 1 (larger values are capped to 1 with a startup warning until each audit runs in its own process: audits in one process share LeakPro's shadow-model state) | `LEAKPRO_WEBAPP_AUDIT_WORKERS` |
 | Waiting trainings / audits | 8 each, then `429` | `LEAKPRO_WEBAPP_MAX_QUEUED` |
 | Docker port binding | `127.0.0.1` only | `docker-compose.yml` |
 

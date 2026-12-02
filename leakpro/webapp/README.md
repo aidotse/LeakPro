@@ -113,13 +113,13 @@ as the compatibility check) never inherit the token. The image sets `LEAKPRO_WEB
 | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap, enforced while the upload is received (`413`). |
 | `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. A `TMPDIR` on another volume only needs room for the upload being received. |
 | `LEAKPRO_WEBAPP_JOB_TTL_DAYS` | `0` (off) | Delete jobs that have not changed for this many days. Checked at startup and then hourly; queued or running jobs are kept. Each deletion is logged. |
-| `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are unsafe** for now: concurrent audits share one Python process (`sys.path`, `sys.modules`, GPU memory). |
+| `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are currently capped to 1**, with a startup warning: concurrent audits in one Python process share LeakPro's shadow-model handlers, `sys.path`, `sys.modules` and GPU memory, and would give wrong results. The cap goes away once each audit runs in its own process. |
 | `LEAKPRO_WEBAPP_MAX_QUEUED` | `8` | Trainings, and separately audits, that may wait for a worker. Further `/train` or `/start` calls get `429`. |
 
 ## Jobs, queues and cancelling
 
-Training and audits have separate workers. One model trains at a time; up to
-`LEAKPRO_WEBAPP_AUDIT_WORKERS` audits run at once. Work that is waiting for a worker is shown as
+Training and audits have separate workers. One model trains at a time, and one audit runs at a
+time (see `LEAKPRO_WEBAPP_AUDIT_WORKERS`). Work that is waiting for a worker is shown as
 **queued**, with its position, and can be cancelled from the UI (or
 `POST /jobs/{id}/cancel` for an audit, `POST /jobs/{id}/models/{name}/cancel` for a training).
 A cancelled audit goes back to `pending`; a cancelled training is marked as failed.

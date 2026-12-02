@@ -459,12 +459,7 @@ class ShadowModelHandler(ModelHandler):
             Module: The loaded shadow model.
 
         """
-        if index < 0:
-            raise ValueError("Index cannot be negative")
-        if index >= len(os.listdir(self.storage_path)):
-            raise ValueError("Index out of range")
-
-        model_path = f"{self.storage_path}/{self.model_storage_name}_{index}.pt"
+        model_path = self._stored_file(index, f"{self.model_storage_name}_{index}.pt")
         shadow_model, criterion = self._load_model(model_path)
         return PytorchModel(shadow_model, criterion)
 
@@ -491,12 +486,17 @@ class ShadowModelHandler(ModelHandler):
             Module: The loaded metadata.
 
         """
+        metadata_path = self._stored_file(index, f"{self.metadata_storage_name}_{index}.json")
+        return self._load_metadata(metadata_path, ShadowModelTrainingSchema)
+
+    def _stored_file(self:Self, index:int, filename:str) -> str:
+        """Path of a stored shadow model file; ``ValueError`` if that model index was never stored."""
         if index < 0:
             raise ValueError("Index cannot be negative")
-        if index >= len(os.listdir(self.storage_path)):
-            raise ValueError("Index out of range")
-        metadata_path = f"{self.storage_path}/{self.metadata_storage_name}_{index}.json"
-        return self._load_metadata(metadata_path, ShadowModelTrainingSchema)
+        path = os.path.join(self.storage_path, filename)
+        if not os.path.isfile(path):
+            raise ValueError(f"No shadow model with index {index} in {self.storage_path}")
+        return path
 
     def get_shadow_model_metadata(self:Self, model_indices:list[int]) -> list:
         """Load the the shadow model metadata."""
