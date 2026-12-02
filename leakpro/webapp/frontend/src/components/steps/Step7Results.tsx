@@ -57,11 +57,13 @@ export default function Step7Results({ jobId, onRestart, autoOpenCompare }: Prop
       });
   }, [jobId]);
 
+  // Every job is listed, so unfinished or failed ones (which still hold their uploads) can be
+  // deleted too; only finished ones have results to add.
   // Pre-load job list when arriving via "View Previous Results"
   useEffect(() => {
     if (autoOpenCompare && !pastJobs) {
       api.listJobs()
-        .then((jobs) => setPastJobs(jobs.filter((j) => j.status === "done")))
+        .then(setPastJobs)
         .catch(() => setPastJobs([]));
     }
   }, [autoOpenCompare]);
@@ -71,7 +73,7 @@ export default function Step7Results({ jobId, onRestart, autoOpenCompare }: Prop
     if (!pastJobs) {
       try {
         const jobs = await api.listJobs();
-        setPastJobs(jobs.filter((j) => j.status === "done"));
+        setPastJobs(jobs);
       } catch {
         setPastJobs([]);
       }
@@ -187,14 +189,14 @@ export default function Step7Results({ jobId, onRestart, autoOpenCompare }: Prop
       {showCompare && (
         <div className="rounded-xl border border-slate-200 dark:border-surface-border bg-slate-50 dark:bg-surface p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between">
-            <p className="font-bold text-sm">Load results from a previous session</p>
+            <p className="font-bold text-sm">Load results from a previous session, or delete old sessions</p>
             <button onClick={() => setShowCompare(false)} className="material-symbols-outlined text-base text-slate-400 hover:text-slate-600">close</button>
           </div>
           {deleteError && <p className="text-sm text-red-500">{deleteError}</p>}
           {!pastJobs ? (
             <span className="material-symbols-outlined animate-spin text-primary">sync</span>
           ) : pastJobs.filter((j) => j.job_id !== jobId).length === 0 ? (
-            <p className="text-slate-500 text-sm">No other completed sessions found.</p>
+            <p className="text-slate-500 text-sm">No other sessions found.</p>
           ) : (
             <div className="flex flex-col gap-2">
               {pastJobs
@@ -217,7 +219,11 @@ export default function Step7Results({ jobId, onRestart, autoOpenCompare }: Prop
                         )}
                         <p className="text-xs text-slate-400">{new Date(j.created_at).toLocaleString()}</p>
                       </div>
-                      {loaded ? (
+                      {j.status !== "done" ? (
+                        <span className="text-xs text-slate-400 font-semibold shrink-0" title="Only finished sessions have results to add">
+                          {j.status}
+                        </span>
+                      ) : loaded ? (
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="text-xs text-green-600 font-semibold flex items-center gap-1">
                             <span className="material-symbols-outlined text-sm">check_circle</span> Loaded

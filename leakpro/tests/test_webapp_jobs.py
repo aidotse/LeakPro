@@ -194,6 +194,68 @@ class TestQueuedStatus(_Jobs):
         assert [m["name"] for m in self.main._jobs[train_job]["models"]] == ["m", "a", "b", "c"]
 
 
+class TestAuditEnd(_Jobs):
+    """How an audit ends: final lines before the final status, and every way out fails the job."""
+
+    def test_failure_lines_come_before_failed_status(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """When the job turns failed (and the log stream would close), its traceback is already logged."""
+        job_id = self.new_job()
+        real_save = self.main._save_job
+        log_at_failure: list[str] = []
+
+        def save(jid: str) -> None:
+            if jid == job_id and self.main._jobs[jid].get("status") == "failed" and not log_at_failure:
+                log_at_failure.extend(_drain(self.main._job_logs[jid]))
+            real_save(jid)
+
+        monkeypatch.setattr(self.main, "_save_job", save)
+        self.start(job_id)
+        self.gate.set()
+        _wait_for(lambda: self.status(job_id) == "failed", what="audit to fail")
+        assert any(line.startswith("[worker] FAILED") for line in log_at_failure), log_at_failure
+
+    def test_sys_exit_in_uploaded_code_fails_the_job(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """sys.exit() in handler.py: the job fails (not 'running' forever) and can be restarted and deleted."""
+        from leakpro.webapp.backend import worker
+
+        def exiting_handler_cls(*_a: object) -> None:
+            raise SystemExit(3)
+
+        monkeypatch.setattr(worker, "_get_handler_cls", exiting_handler_cls)
+        job_id = self.new_job()
+        self.start(job_id)
+        _wait_for(lambda: self.status(job_id) == "failed", what="audit to fail")
+        status = self.client.get(f"/jobs/{job_id}/status", headers=self.auth).json()
+        assert "SystemExit" in status["error"]
+        _wait_for(lambda: not self.main._futures, what="the audit worker to finish")
+        assert self.start(job_id).status_code == 200  # can be started again
+        _wait_for(lambda: self.status(job_id) == "failed", what="second audit to fail")
+        _wait_for(lambda: not self.main._futures, what="the audit worker to finish")
+        assert self.client.delete(f"/jobs/{job_id}", headers=self.auth).status_code == 200
+
+    def test_sys_exit_in_training_marks_the_model_failed(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def exiting_load_dataset(_path: Path) -> None:
+            raise SystemExit(1)
+
+        monkeypatch.setattr(self.main, "load_dataset", exiting_load_dataset)
+        job_id = self.new_job()
+        self.train(job_id, "a")
+        _wait_for(lambda: self.model_status(job_id, "a") == "error", what="training to fail")
+        _wait_for(lambda: "__TRAIN_DONE__a|error" in _drain(self.main._job_logs[job_id]), what="__TRAIN_DONE__")
+
+    def test_rejected_start_keeps_the_earlier_error(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """/start answered 429: the failed job keeps its status and the reason it failed."""
+        monkeypatch.setattr(self.main, "MAX_QUEUED", 1)
+        running, waiting, failed = self.new_job(), self.new_job(), self.new_job()
+        self.start(running)
+        _wait_for(lambda: self.status(running) == "running", what="audit to start")
+        assert self.start(waiting).status_code == 200
+        self.main._jobs[failed].update(status="failed", error="Audit failed: earlier reason")
+        assert self.start(failed).status_code == 429
+        status = self.client.get(f"/jobs/{failed}/status", headers=self.auth).json()
+        assert status["status"] == "failed" and status["error"] == "Audit failed: earlier reason"
+
+
 class TestStdoutRouting(_Jobs):
     """print() output goes to the job whose worker thread printed it."""
 

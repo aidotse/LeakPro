@@ -7,6 +7,7 @@ import logging
 import subprocess
 import sys
 import textwrap
+import uuid
 from pathlib import Path
 
 from .errors import client_error, new_error_id
@@ -197,7 +198,9 @@ def run_check(
 ) -> CompatResult:
     """Run compat check in an isolated subprocess. Returns CompatResult."""
     job_dir = Path(arch_path).parent
-    runner = job_dir / "_leakpro_check_runner.py"
+    # One runner file per call: checks run in worker threads, so two on one job can overlap, and
+    # each deletes its own runner when it is done.
+    runner = job_dir / f"_leakpro_check_runner_{uuid.uuid4().hex}.py"
     runner.write_text(_RUNNER_SCRIPT)
     cmd = [
         sys.executable,

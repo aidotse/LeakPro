@@ -131,3 +131,37 @@ class TestSampleEndpoints(_WithClient):
         res = self.client.get(f"/jobs/{job_id}/{endpoint}/{index}", headers=self.auth)
         assert res.status_code == 404, res.text
         assert "out of range" in res.json()["detail"]
+
+
+def test_overlapping_checks_use_their_own_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two /check runs on one job at once: each has its own runner file, which outlives its subprocess."""
+    import json
+    import subprocess
+    import threading
+
+    from leakpro.webapp.backend import checker
+
+    runners, missing = [], []
+    both_started = threading.Barrier(2)
+
+    def fake_run(cmd: list, **_k: object) -> subprocess.CompletedProcess:
+        runner = Path(cmd[1])
+        runners.append(runner)
+        both_started.wait(10)  # both checks are inside their subprocess at the same time
+        if not runner.exists():
+            missing.append(runner)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    monkeypatch.setattr(checker.subprocess, "run", fake_run)
+    arch = tmp_path / "arch.py"
+    arch.write_text("")
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(checker.run_check(arch, None, [3])))
+               for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert [r.ok for r in results] == [True, True]
+    assert len(set(runners)) == 2 and not missing
+    assert not list(tmp_path.glob("_leakpro_check_runner*"))  # each removed its own

@@ -1,3 +1,7 @@
+#
+# Copyright 2023-2026 Lindholmen Science Park AB
+# SPDX-License-Identifier: Apache-2.0
+#
 """Client-safe error text for the webapp backend.
 
 What a client is shown when something fails:
@@ -28,7 +32,7 @@ import re
 import secrets
 import traceback
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Callable, Iterable, Optional, Union
 
 _logger = logging.getLogger("leakpro.webapp")
 
@@ -82,18 +86,28 @@ def _dir_prefixes(job_dir: Optional[PathLike]) -> list[str]:
     return sorted((s.rstrip("/\\") for s in spellings if s not in ("", "/")), key=len, reverse=True)
 
 
+def _redact(text: str, prefixes: Iterable[str]) -> str:
+    for prefix in prefixes:
+        # "<job_dir>/models/m1/arch.py" -> "models/m1/arch.py"; the bare job dir -> "."
+        text = re.sub(re.escape(prefix) + r"[\\/]", "", text)
+        text = re.sub(re.escape(prefix) + r"(?![\w.-])", ".", text)
+    text = _WINDOWS_PATH.sub(SERVER_PATH, text)
+    return _POSIX_PATH.sub(SERVER_PATH, text)
+
+
 def redact_paths(text: str, job_dir: Optional[PathLike] = None) -> str:
     """Make paths in ``text`` safe to show a client.
 
     Paths inside ``job_dir`` become relative to it; any other absolute path becomes
     :data:`SERVER_PATH`. Nothing else is changed.
     """
-    for prefix in _dir_prefixes(job_dir):
-        # "<job_dir>/models/m1/arch.py" -> "models/m1/arch.py"; the bare job dir -> "."
-        text = re.sub(re.escape(prefix) + r"[\\/]", "", text)
-        text = re.sub(re.escape(prefix) + r"(?![\w.-])", ".", text)
-    text = _WINDOWS_PATH.sub(SERVER_PATH, text)
-    return _POSIX_PATH.sub(SERVER_PATH, text)
+    return _redact(text, _dir_prefixes(job_dir))
+
+
+def path_redactor(job_dir: Optional[PathLike]) -> Callable[[str], str]:
+    """:func:`redact_paths` for many texts about one job: the job directory is resolved only once."""
+    prefixes = _dir_prefixes(job_dir)
+    return lambda text: _redact(text, prefixes)
 
 
 def clean_message(text: str, job_dir: Optional[PathLike] = None, limit: int = MAX_MESSAGE_CHARS) -> str:

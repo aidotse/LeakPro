@@ -32,8 +32,10 @@ Configuration (all optional, read from the environment at import time):
 ``LEAKPRO_WEBAPP_JOBS_DIR``
     Where jobs are stored. Default ``<repo>/webapp_jobs``.
 ``LEAKPRO_WEBAPP_CACHE_DIR``
-    Runtime downloads and caches, kept out of the source tree. Default
-    ``<repo>/webapp_cache``.
+    Directory reserved for runtime downloads and caches, which the path
+    endpoints always refuse. Default ``<repo>/webapp_cache``. Nothing is
+    written there yet: the built-in CIFAR-10 fallback still downloads into
+    ``examples/mia/cifar/data``.
 ``LEAKPRO_WEBAPP_LOG_LINES``
     Lines of each job's log kept in memory for the live log stream (integer
     >= 1). Default 5000. A client that falls further behind is told how many
@@ -46,7 +48,8 @@ Configuration (all optional, read from the environment at import time):
     Free disk space (GB) that uploads and server-side copies must leave on the
     jobs volume; otherwise they get 507. Default 5. Multipart uploads are
     spooled in ``<jobs dir>/.tmp`` (unless ``TMPDIR`` is set), so the reserve
-    covers them too.
+    covers them too. A ``TMPDIR`` on another volume only needs room for the
+    upload being received.
 ``LEAKPRO_WEBAPP_JOB_TTL_DAYS``
     Delete jobs that have not changed for this many days (checked at startup
     and hourly; queued or running jobs are kept). Default 0: never.
@@ -70,7 +73,7 @@ import secrets
 import shutil
 import tempfile
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 from fastapi import HTTPException
 
@@ -107,7 +110,7 @@ DATA_ROOTS = [Path(p).expanduser().resolve()
 JOBS_ROOT = Path(os.environ.get("LEAKPRO_WEBAPP_JOBS_DIR") or _REPO_ROOT / "webapp_jobs")
 #: Temporary files of uploads in progress, on the jobs volume.
 SPOOL_DIR = JOBS_ROOT / ".tmp"
-#: Runtime downloads and caches, kept out of the source tree.
+#: Reserved for runtime downloads and caches (the path endpoints refuse it); nothing writes there yet.
 CACHE_DIR = Path(os.environ.get("LEAKPRO_WEBAPP_CACHE_DIR") or _REPO_ROOT / "webapp_cache")
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("LEAKPRO_WEBAPP_MAX_UPLOAD_MB", "2048")) * 1024 * 1024)
@@ -330,27 +333,45 @@ def safe_copy(src: Path, dest: Path, max_bytes: int | None = None) -> int:
 # Disk use
 # ---------------------------------------------------------------------------
 
-def check_free_space(expected_bytes: int, paths: Iterable[Path] = ()) -> None:
+def _volume(path: Path) -> tuple[int, Any] | None:
+    """``(device id, disk usage)`` of the volume holding ``path``, or None if it cannot be read."""
+    try:
+        return os.stat(path).st_dev, shutil.disk_usage(path)
+    except OSError:
+        return None  # not created yet: its parent volume is checked through JOBS_ROOT
+
+
+def check_free_space(expected_bytes: int, paths: Iterable[Path] = (), spool_bytes: int | None = None) -> None:
     """Raise 507 unless writing ``expected_bytes`` leaves LEAKPRO_WEBAPP_MIN_FREE_GB free.
 
-    Checked on the jobs volume, the upload spool directory and any extra ``paths``.
+    The reserve is checked on the jobs volume and on the volumes of ``paths`` (where the bytes will be
+    written). ``spool_bytes`` is for multipart uploads only, which Starlette first spools in the temp
+    directory: when that is on another volume (``TMPDIR`` set), it must have room for the upload
+    itself. It is not held to the reserve, which is about the jobs volume.
     """
-    seen = set()
-    for path in (JOBS_ROOT, Path(tempfile.gettempdir()), *paths):
-        try:
-            usage = shutil.disk_usage(path)
-        except OSError:
-            continue  # not created yet: its parent volume is checked through JOBS_ROOT
-        if usage in seen:
+    expected = max(0, expected_bytes)
+    checked = set()
+    for path in (JOBS_ROOT, *paths):
+        volume = _volume(path)
+        if volume is None or volume[0] in checked:
             continue
-        seen.add(usage)
-        if usage.free - max(0, expected_bytes) < MIN_FREE_BYTES:
+        checked.add(volume[0])
+        if volume[1].free - expected < MIN_FREE_BYTES:
             raise HTTPException(
                 status_code=507,
                 detail=(f"Not enough free disk space on the server: this needs about "
-                        f"{expected_bytes / 1024 ** 2:.0f} MB, and "
+                        f"{expected / 1024 ** 2:.0f} MB, and "
                         f"{MIN_FREE_BYTES / 1024 ** 3:g} GB must stay free (LEAKPRO_WEBAPP_MIN_FREE_GB)."),
             )
+    if spool_bytes is None:
+        return
+    spool = _volume(Path(tempfile.gettempdir()))
+    if spool is not None and spool[0] not in checked and spool[1].free < max(0, spool_bytes):
+        raise HTTPException(
+            status_code=507,
+            detail=(f"Not enough free disk space in the server's temporary directory (TMPDIR) to receive "
+                    f"this upload of about {spool_bytes / 1024 ** 2:.0f} MB."),
+        )
 
 
 _UPLOAD_PATH = re.compile(r"^/jobs/[^/]+/upload/")
@@ -387,7 +408,8 @@ class UploadLimitMiddleware:
         try:
             if length is not None and length > limit:
                 raise _too_large()
-            check_free_space(length or 0)
+            # The body is spooled in the temp directory first, then copied into the job directory.
+            check_free_space(length or 0, spool_bytes=length or 0)
         except HTTPException as e:
             from starlette.responses import JSONResponse  # noqa: PLC0415
 

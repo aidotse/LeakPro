@@ -45,13 +45,21 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
   return { Authorization: `Bearer ${getToken()}`, ...(extra ?? {}) };
 }
 
+/** A failed request: `message` is the response body (see errorDetail), `status` the HTTP status. */
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function handle<T>(res: Response): Promise<T> {
   if (res.status === 401) {
     // Stale or wrong token — drop it so the next call re-prompts.
     clearToken();
-    throw new Error("Unauthorized: check the API token printed in the backend log.");
+    throw new ApiError(401, "Unauthorized: check the API token printed in the backend log.");
   }
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new ApiError(res.status, await res.text());
   return res.json();
 }
 
@@ -87,8 +95,10 @@ export const api = {
   // Deletes the job and all its files on the server (409 while an audit or training is queued/running).
   deleteJob: (id: string) =>
     fetch(`${BASE}/jobs/${id}`, { method: "DELETE", headers: authHeaders() }).then((r) => handle<{ ok: boolean }>(r)),
+  // log_seq: where the job's log stands now (a `since` for logsSocketUrl).
   getStatus: (id: string) =>
-    get<{ job_id: string; status: string; error?: string; queue_position?: number | null }>(`/jobs/${id}/status`),
+    get<{ job_id: string; status: string; error?: string; queue_position?: number | null; log_seq: number }>(
+      `/jobs/${id}/status`),
 
   // Step 1
   uploadData: (id: string, file: File) => upload<DataMeta>(`/jobs/${id}/upload/data`, file),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import logging
 import os
@@ -375,6 +376,47 @@ async def _store_copy(src: Path, dest: Path) -> None:
     await run_in_threadpool(safe_copy, src, dest)
 
 
+# One lock per job around storing and converting its dataset: convert_upload rewrites
+# data_converted.npz and its meta file, and the job's data_path / data_meta must describe the file
+# that ends up on disk, so two uploads (or data-path calls) on one job run one after the other.
+_data_locks: dict[str, threading.Lock] = {}
+
+
+def _data_lock(job_id: str) -> threading.Lock:
+    with _save_locks_guard:
+        return _data_locks.setdefault(job_id, threading.Lock())
+
+
+_UNSUPPORTED_DATA_FORMAT = (
+    "Unsupported dataset format. Upload .npz (data + targets), .npy, .csv, .json, .jsonl or .parquet."
+)
+
+
+def _convert_dataset(job_id: str, src: Path, context: str, upload: UploadFile | None = None) -> DataMeta:
+    """Store ``upload`` at ``src`` (if given), convert ``src`` into the job's dataset and record it.
+
+    Runs in a worker thread, under the job's data lock from the store to the save of the job state.
+    """
+    job = _get_job(job_id)
+    job_dir = _job_dir(job_id)
+    with _data_lock(job_id):
+        if upload is not None:
+            save_upload(upload.file, src)
+        try:
+            converted = convert_upload(src, job_dir)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=client_error(e, context, job_dir)) from e
+        if converted is None:
+            raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
+        dest, meta = converted
+        job["data_path"] = str(dest)
+        job["data_meta"] = meta.model_dump()
+        _save_job(job_id)
+    return meta
+
+
 def _submit(kind: str, key: str, fn: Any) -> int:
     """Queue ``fn`` on the ``kind`` pool under ``key``; return its 1-based queue position.
 
@@ -394,7 +436,10 @@ def _submit(kind: str, key: str, fn: Any) -> int:
         with _queue_lock:
             if key in _waiting[kind]:
                 _waiting[kind].remove(key)
-        fn()
+        try:
+            fn()
+        except BaseException:  # noqa: BLE001 - the task sets its own final status; never lose the error
+            _logger.exception("Unhandled error in %s task %s", kind, key)
 
     def _forget(done: Future) -> None:
         with _queue_lock:
@@ -432,10 +477,16 @@ def _cancel_waiting(kind: str, key: str) -> bool | None:
 # Job state persistence — survives backend restarts
 # ---------------------------------------------------------------------------
 
-# One lock per job serialises its state.json writes: the event loop and a worker thread both save
-# a job (e.g. /train saves right after submitting while an idle worker already marks it training).
+# The event loop and worker threads both save a job (e.g. /train saves right after submitting while
+# an idle worker already marks it training). Each save takes a number under the job's lock, then
+# serialises and writes a temporary file without the lock, and renames it over state.json under the
+# lock only if no later-numbered save got there first. A later save started after every change it
+# must record, so state.json always ends with the newest state, and the lock is only ever held for a
+# rename: the event loop never waits on another thread's serialisation.
 _save_locks: dict[str, threading.Lock] = {}
 _save_locks_guard = threading.Lock()
+_save_numbers = itertools.count(1)
+_saved_number: dict[str, int] = {}  # per job, the number of the save now in state.json
 
 
 def _save_lock(job_id: str) -> threading.Lock:
@@ -444,39 +495,51 @@ def _save_lock(job_id: str) -> threading.Lock:
 
 
 def _save_job(job_id: str) -> None:
-    """Write job state to state.json so it survives backend restarts.
+    """Write job state to state.json so it survives backend restarts (blocking: see _save_job_async).
 
-    The state is written to a temporary file in the job directory and renamed over state.json, under
-    the job's save lock, so a reader or a crash never sees a half-written file.
+    The state is written to a temporary file in the job directory and renamed over state.json, so a
+    reader or a crash never sees a half-written file, and an older snapshot never replaces a newer one.
     """
     job = _jobs.get(job_id)
     if job is None:
         return
-    with _save_lock(job_id):
+    lock = _save_lock(job_id)
+    with lock:
         # Last change to the job: LEAKPRO_WEBAPP_JOB_TTL_DAYS expires jobs by this.
         job["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
-        job_dir = _job_dir(job_id)
-        tmp_path: str | None = None
-        try:
-            serializable: dict[str, Any] = {}
-            for k, v in list(job.items()):
-                if isinstance(v, JobStatus):
-                    serializable[k] = v.value
-                elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
-                    serializable[k] = v
-            text = json.dumps(serializable, indent=2)
-            fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".state.", suffix=".tmp")
-            with os.fdopen(fd, "w") as f:
-                f.write(text)
-            os.replace(tmp_path, job_dir / "state.json")
-            tmp_path = None
-        except Exception:
-            _logger.warning("Could not save the state of job %s", job_id, exc_info=True)
-            # Never crash a request just because we couldn't save
-        finally:
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
+        number = next(_save_numbers)
+    job_dir = _job_dir(job_id)
+    tmp_path: str | None = None
+    try:
+        serializable: dict[str, Any] = {}
+        for k, v in list(job.items()):
+            if isinstance(v, JobStatus):
+                serializable[k] = v.value
+            elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
+                serializable[k] = v
+        # No indent: only then does json use its C encoder; with indent it falls back to the
+        # pure-Python one, several times slower on jobs with large audit results.
+        text = json.dumps(serializable, separators=(",", ":"))
+        fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".state.", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        with lock:
+            if number > _saved_number.get(job_id, 0):
+                os.replace(tmp_path, job_dir / "state.json")
+                _saved_number[job_id] = number
+                tmp_path = None
+    except Exception:
+        _logger.warning("Could not save the state of job %s", job_id, exc_info=True)
+        # Never crash a request just because we couldn't save
+    finally:
+        if tmp_path is not None:  # failed, or a newer save is already in place
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+async def _save_job_async(job_id: str) -> None:
+    """:func:`_save_job` for request handlers: serialising a job with large results is slow, so a thread does it."""
+    await run_in_threadpool(_save_job, job_id)
 
 
 def _write_train_log_only(log_file: Any, text: str) -> None:
@@ -528,7 +591,7 @@ def _load_jobs() -> None:
             if not state.get("updated_at"):
                 state["updated_at"] = datetime.fromtimestamp(state_path.stat().st_mtime, tz=timezone.utc).isoformat()
             _jobs[job_id] = state
-            _job_logs[job_id] = JobLog(LOG_LINES)
+            _job_logs[job_id] = JobLog(LOG_LINES, job_dir=job_dir)
         except Exception:
             pass  # Skip corrupted state files
 
@@ -565,6 +628,8 @@ async def _delete_job(job_id: str) -> None:
     _job_logs.pop(job_id, None)
     with _save_locks_guard:
         _save_locks.pop(job_id, None)
+        _data_locks.pop(job_id, None)
+        _saved_number.pop(job_id, None)
     if tombstone is not None:
         try:
             await run_in_threadpool(shutil.rmtree, tombstone)
@@ -725,8 +790,8 @@ async def create_job() -> JobSummary:
         "created_at": datetime.now(tz=timezone.utc).isoformat(),
         "models": [],
     }
-    _job_logs[job_id] = JobLog(LOG_LINES)
-    _save_job(job_id)
+    _job_logs[job_id] = JobLog(LOG_LINES, job_dir=_job_dir(job_id))
+    await _save_job_async(job_id)
     return JobSummary(job_id=job_id, status=JobStatus.pending,
                       created_at=_jobs[job_id]["created_at"])
 
@@ -734,8 +799,9 @@ async def create_job() -> JobSummary:
 @app.get("/jobs/{job_id}/status")
 async def get_status(job_id: str) -> dict:
     job = _get_job(job_id)
+    # log_seq: where the job's log stands now (a ?since= for following work started elsewhere).
     return {"job_id": job_id, "status": job["status"], "error": job.get("error"),
-            "queue_position": _queue_position("audit", job_id)}
+            "queue_position": _queue_position("audit", job_id), "log_seq": _job_logs[job_id].seq}
 
 
 @app.delete("/jobs/{job_id}")
@@ -756,39 +822,21 @@ async def delete_job(job_id: str) -> dict:
 # Step 1 — Upload dataset
 # ---------------------------------------------------------------------------
 
-_UNSUPPORTED_DATA_FORMAT = (
-    "Unsupported dataset format. Upload .npz (data + targets), .npy, .csv, .json, .jsonl or .parquet."
-)
-
-
 @app.post("/jobs/{job_id}/upload/data", response_model=DataMeta)
 async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
-    job = _get_job(job_id)
+    _get_job(job_id)
     dest = _job_dir(job_id) / f"data{safe_suffix(file.filename)}"
-    await _store_upload(file, dest)
+    check_free_space(file.size or 0, [dest.parent])
     # Safe formats (.npz/.parquet/.csv/...) are converted here, at the trust
     # boundary, into a server-generated population .npz. Nothing is ever
     # unpickled; .pkl uploads are rejected by convert_upload.
-    try:
-        converted = await run_in_threadpool(convert_upload, dest, _job_dir(job_id))
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400,
-                            detail=client_error(e, "Failed to convert upload", _job_dir(job_id))) from e
-    if converted is None:
-        raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
-    dest, meta = converted
-    job["data_path"] = str(dest)
-    job["data_meta"] = meta.model_dump()
-    _save_job(job_id)
-    return meta
+    return await run_in_threadpool(_convert_dataset, job_id, dest, "Failed to convert upload", file)
 
 
 @app.post("/jobs/{job_id}/data-path", response_model=DataMeta)
 async def set_data_path(job_id: str, body: dict) -> DataMeta:
     """Use a dataset already on the server by absolute path."""
-    job = _get_job(job_id)
+    _get_job(job_id)
     path = confine(body.get("path", ""))
     if not path.exists():
         raise HTTPException(status_code=400, detail="Path does not exist")
@@ -796,20 +844,7 @@ async def set_data_path(job_id: str, body: dict) -> DataMeta:
         raise HTTPException(status_code=400, detail="Path is not a file")
     # The conversion writes a copy of the dataset into the job directory.
     check_free_space(path.stat().st_size, [_job_dir(job_id)])
-    try:
-        converted = await run_in_threadpool(convert_upload, path, _job_dir(job_id))
-        if converted is None:
-            raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
-        path, meta = converted
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400,
-                            detail=client_error(e, "Failed to inspect file", _job_dir(job_id))) from e
-    job["data_path"] = str(path)
-    job["data_meta"] = meta.model_dump()
-    _save_job(job_id)
-    return meta
+    return await run_in_threadpool(_convert_dataset, job_id, path, "Failed to inspect file")
 
 
 @app.post("/jobs/{job_id}/upload/dataset-handler")
@@ -843,7 +878,7 @@ async def set_dataset_handler_path(job_id: str, body: dict) -> dict:
 async def set_handler_config(job_id: str, config: HandlerConfig) -> dict:
     job = _get_job(job_id)
     job["handler_config"] = config.model_dump()
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -898,7 +933,7 @@ async def set_arch_config(job_id: str, config: ArchConfig) -> dict:
     if config.preset and config.preset in _PRESET_ARCHS:
         arch_dest = _job_dir(job_id) / "arch.py"
         arch_dest.write_text(_PRESET_ARCHS[config.preset])
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -1053,7 +1088,7 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
         })
     elif result.ok:
         existing["status"] = "ready"
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return result
 
 
@@ -1070,7 +1105,7 @@ async def remove_model(job_id: str, model_name: str) -> dict:
         raise HTTPException(status_code=409,
                             detail=f"Model {model_name} is queued or training; cancel it or wait for it first.")
     job["models"] = [m for m in job.get("models", []) if m["name"] != model_name]
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -1403,7 +1438,8 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 "test_loss_final": test_loss,
             }))
 
-        except Exception as e:  # noqa: BLE001
+        # BaseException: a sys.exit() in uploaded code must not leave the model "training" for good.
+        except BaseException as e:  # noqa: BLE001
             model_entry["status"] = "error"
             _save_job(job_id)
             # The log stream shows only the frames in the operator's own code (arch.py, handler.py);
@@ -1412,6 +1448,8 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             for line in report.splitlines():
                 log_q.put(line)
             _write_train_log_only(_train_log_file, traceback.format_exc())
+            if not isinstance(e, (Exception, SystemExit)):
+                raise
         finally:
             joblog.set_sink(None)
             if _orig_tqdm:
@@ -1432,7 +1470,7 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
     except HTTPException:
         job["models"] = previous_models
         raise
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True, "model_name": params.name, "status": "queued", "queue_position": position,
             "log_seq": log_seq}
 
@@ -1468,7 +1506,7 @@ async def cancel_training(job_id: str, model_name: str) -> dict:
         if model["name"] == model_name:
             model["status"] = "error"
             model["error"] = "cancelled"
-    _save_job(job_id)
+    await _save_job_async(job_id)
     log_q = _job_logs[job_id]
     log_q.put(f"[train] Cancelled before it started: {model_name}")
     log_q.put(f"__TRAIN_DONE__{model_name}|cancelled")
@@ -1501,7 +1539,7 @@ async def set_attack_config(job_id: str, configs: list[ModelAttackConfig]) -> di
     for model in job.get("models", []):
         if model["name"] in cfg_map:
             model["attacks"] = [a.model_dump() for a in cfg_map[model["name"]]]
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -1517,9 +1555,8 @@ async def start_audit(job_id: str) -> dict:
         raise HTTPException(status_code=409, detail=f"Audit already {status.value}")
     # Claim the job synchronously as queued: the worker sets `running` when it actually
     # starts, so repeat calls in between get 409 instead of queuing a second audit.
-    previous = job.get("status", JobStatus.pending)
+    previous = job.get("status", JobStatus.pending), job.pop("error", None)
     job["status"] = JobStatus.queued
-    job.pop("error", None)
     log_q = _job_logs[job_id]
     # Every line of this audit comes after log_seq: the UI streams from there (?since=).
     log_seq = log_q.seq
@@ -1527,9 +1564,12 @@ async def start_audit(job_id: str) -> dict:
         position = _submit("audit", job_id,
                            lambda: run_audit_job(job_id, _job_dir(job_id), job, log_q, _save_job))
     except HTTPException:
-        job["status"] = previous
+        # Not queued (429): the job is as it was, including the reason an earlier run failed.
+        job["status"], error = previous
+        if error is not None:
+            job["error"] = error
         raise
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True, "status": JobStatus.queued.value, "queue_position": position, "log_seq": log_seq}
 
 
@@ -1544,9 +1584,10 @@ async def cancel_audit(job_id: str) -> dict:
         raise HTTPException(status_code=409, detail=f"Audit is not queued (status: {status.value}).")
     if _cancel_waiting("audit", job_id) is False:
         raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
-    job["status"] = JobStatus.pending
-    _save_job(job_id)
+    # The line before the status change: an open log stream reports the status and may then close.
     _job_logs[job_id].put("[worker] Audit cancelled before it started")
+    job["status"] = JobStatus.pending
+    await _save_job_async(job_id)
     return {"ok": True, "status": JobStatus.pending.value}
 
 

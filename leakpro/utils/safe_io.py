@@ -811,7 +811,10 @@ def _member_memmap(path: PathLike, npz: Any, name: str) -> Optional[np.ndarray]:
     bytes sit contiguously in the file: after the zip local header and the ``.npy`` header. Object
     arrays are refused exactly as ``np.load(..., allow_pickle=False)`` refuses them.
     """
-    info = npz.zip.getinfo(name + ".npy")
+    # The member's zip name, looked up the way NpzFile does: the name as it is, then with ".npy"
+    # (np.savez adds the suffix; an archive written another way may not have it).
+    member = name if name in npz.zip.namelist() else name + ".npy"
+    info = npz.zip.getinfo(member)
     if info.compress_type != zipfile.ZIP_STORED:
         return None
     with open(path, "rb") as f:
