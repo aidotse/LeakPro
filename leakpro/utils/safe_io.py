@@ -14,7 +14,8 @@ What                   Format                           Functions
 =====================  ===============================  ===========================================
 Population / dataset   ``.npz`` + embedded JSON header  :func:`save_population`,
                                                         :func:`save_population_from_dataset`,
-                                                        :func:`load_population`
+                                                        :func:`load_population`,
+                                                        :func:`read_population_rows` (one sample)
 Model weights          ``torch.save`` state dict        :func:`save_state_dict`, :func:`load_state_dict`
                        (``.pt``), read with
                        ``weights_only=True``
@@ -53,8 +54,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import operator
 import os
 import re
+import struct
 import types
 import zipfile
 from dataclasses import dataclass, field
@@ -732,6 +735,17 @@ def _read_population_header(path: PathLike, npz: Any) -> dict:  # noqa: ANN401
     return header
 
 
+def _decode_params(path: PathLike, npz: Any, header: dict) -> dict:  # noqa: ANN401
+    """Decode a population's params: JSON values, ``param:`` arrays and arrays nested in lists/dicts."""
+    arrays = header["arrays"]
+    nested = {name: _decode_array(name, meta, npz) for name, meta in arrays.items() if name.startswith(_NESTED_PREFIX)}
+    params = _restore_nested_arrays(dict(header.get("params", {})), nested, path)
+    for name, meta in arrays.items():
+        if name.startswith(_PARAM_PREFIX):
+            params[name[len(_PARAM_PREFIX):]] = _decode_array(name, meta, npz)
+    return params
+
+
 def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN401
     """Decode an ``.npz`` that carries a LeakPro population header."""
     header = _read_population_header(path, npz)
@@ -742,12 +756,7 @@ def _decode_population(path: PathLike, npz: Any) -> PopulationData:  # noqa: ANN
         raise ValueError(f"'{path}': data and targets must be arrays, not scalars")
     if len(data) != len(targets):
         raise ValueError(f"'{path}': data has {len(data)} rows but targets has {len(targets)}")
-    nested = {name: _decode_array(name, meta, npz) for name, meta in arrays.items() if name.startswith(_NESTED_PREFIX)}
-    params = _restore_nested_arrays(dict(header.get("params", {})), nested, path)
-    for name, meta in arrays.items():
-        if name.startswith(_PARAM_PREFIX):
-            params[name[len(_PARAM_PREFIX):]] = _decode_array(name, meta, npz)
-    return PopulationData(data=data, targets=targets, params=params)
+    return PopulationData(data=data, targets=targets, params=_decode_params(path, npz, header))
 
 
 def load_population(path: PathLike) -> PopulationData:
@@ -786,3 +795,139 @@ def load_population(path: PathLike) -> PopulationData:
     if len(data) != len(targets):
         raise ValueError(f"'{path}': data has {len(data)} rows but targets has {len(targets)}")
     return PopulationData(data=data, targets=targets, params={})
+
+
+# ---------------------------------------------------------------------------------------------------
+# Single rows without loading the population
+# ---------------------------------------------------------------------------------------------------
+_ZIP_LOCAL_HEADER = struct.Struct("<4s22xHH")  # signature, 22 bytes we skip, name length, extra length
+_ZIP_LOCAL_SIGNATURE = b"PK\x03\x04"
+
+
+def _member_memmap(path: PathLike, npz: Any, name: str) -> Optional[np.ndarray]:  # noqa: ANN401
+    """Memory-map the array ``name`` of an ``.npz`` without reading it; None if it is compressed.
+
+    ``np.savez`` (and so :func:`save_population`) stores members uncompressed, so a member's ``.npy``
+    bytes sit contiguously in the file: after the zip local header and the ``.npy`` header. Object
+    arrays are refused exactly as ``np.load(..., allow_pickle=False)`` refuses them.
+    """
+    # The member's zip name, looked up the way NpzFile does: the name as it is, then with ".npy"
+    # (np.savez adds the suffix; an archive written another way may not have it).
+    member = name if name in npz.zip.namelist() else name + ".npy"
+    info = npz.zip.getinfo(member)
+    if info.compress_type != zipfile.ZIP_STORED:
+        return None
+    with open(path, "rb") as f:
+        f.seek(info.header_offset)
+        local = f.read(_ZIP_LOCAL_HEADER.size)
+        if len(local) != _ZIP_LOCAL_HEADER.size or local[:4] != _ZIP_LOCAL_SIGNATURE:
+            raise ValueError(f"'{path}': corrupt zip entry for array {name!r}")
+        _, name_len, extra_len = _ZIP_LOCAL_HEADER.unpack(local)
+        start = info.header_offset + _ZIP_LOCAL_HEADER.size + name_len + extra_len
+        f.seek(start)
+        version = np.lib.format.read_magic(f)
+        if version == (1, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(f)
+        elif version == (2, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(f)
+        else:
+            return None  # other .npy versions: let the full loader handle them
+        offset = f.tell()
+    if dtype.hasobject:
+        raise ValueError(f"'{path}' contains pickled object arrays, which LeakPro does not load")
+    nbytes = dtype.itemsize * int(np.prod(shape, dtype=np.int64))
+    if offset - start + nbytes > info.file_size:
+        raise ValueError(f"'{path}': array {name!r} is truncated")
+    if nbytes == 0:
+        return np.empty(shape, dtype=dtype)
+    return np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=shape,
+                     order="F" if fortran_order else "C")
+
+
+def _row_of(path: PathLike, array: np.ndarray, index: int, what: str) -> Any:  # noqa: ANN401
+    """Copy row ``index`` out of a (memory-mapped) array, checking the bounds."""
+    if array.ndim == 0:
+        raise ValueError(f"'{path}': {what} must be an array, not a scalar")
+    _check_row_index(index, len(array))
+    row = array[index]
+    return np.array(row) if isinstance(row, np.ndarray) else row
+
+
+def _check_row_index(index: int, n: int) -> None:
+    if not 0 <= index < n:
+        raise IndexError(f"index {index} is out of range for a population of {n} samples")
+
+
+def _header_member_row(path: PathLike, npz: Any, name: str, meta: dict, index: int) -> Optional[tuple]:  # noqa: ANN401
+    """``(row, length)`` of the population array ``name`` (as described by ``meta``), or None to fall back."""
+    if meta.get("ragged"):
+        if name + _OFFSETS_SUFFIX not in npz.files:
+            raise ValueError(f"'{name}': ragged array is missing its '{name}{_OFFSETS_SUFFIX}' offsets")
+        offsets = _member_memmap(path, npz, name + _OFFSETS_SUFFIX)
+        flat = _member_memmap(path, npz, name)
+        if offsets is None or flat is None:
+            return None
+        n = len(offsets) - 1
+        _check_row_index(index, n)
+        piece = np.array(flat[int(offsets[index]):int(offsets[index + 1])])
+        elements = meta.get("elements", "numpy")
+        if elements == "str":
+            return piece.tobytes().decode("utf-8"), n
+        return (torch.from_numpy(piece) if elements == "torch" else piece), n
+    array = _member_memmap(path, npz, name)
+    if array is None:
+        return None
+    row = _row_of(path, array, index, name)
+    if meta.get("kind") == "torch":
+        row = torch.from_numpy(np.asarray(row))
+    return row, len(array)
+
+
+def read_population_rows(path: PathLike, index: int) -> tuple[Any, Any, dict[str, Any]]:  # noqa: C901
+    """Read sample ``index`` of a population: ``(data_row, target_row, params)``, without loading it all.
+
+    Gives the same values as ``load_population(path)`` followed by ``.data[index]`` /
+    ``.targets[index]``, but memory-maps the arrays (which :func:`save_population` and ``np.savez``
+    store uncompressed) and copies out only the requested row, so viewing one sample of a large
+    dataset reads a few kilobytes. A compressed member falls back to :func:`load_population`.
+    Never unpickles: object arrays are refused like :func:`load_population` refuses them.
+
+    Raises ``IndexError`` unless ``0 <= index < len(population)`` (negative indices are not accepted),
+    and ``ValueError`` for a malformed, truncated or pickled file.
+    """
+    reject_legacy_pickle(path, expected="a LeakPro population .npz")
+    index = operator.index(index)
+    try:
+        npz_file = np.load(path, allow_pickle=False)  # reads the zip directory only
+    except FileNotFoundError:
+        raise
+    except (ValueError, OSError, EOFError, zipfile.BadZipFile) as e:
+        raise ValueError(f"Could not read population '{path}' as an .npz without pickle: {e}") from e
+    if not isinstance(npz_file, np.lib.npyio.NpzFile):
+        raise ValueError(f"'{path}' is a single .npy array, not an .npz population with data and targets")
+    with npz_file as npz:
+        if POPULATION_HEADER_KEY in npz.files:
+            header = _read_population_header(path, npz)
+            arrays = header["arrays"]
+            data = _header_member_row(path, npz, "data", arrays["data"], index)
+            targets = _header_member_row(path, npz, "targets", arrays["targets"], index)
+            params = _decode_params(path, npz, header) if data is not None and targets is not None else {}
+        else:
+            data_key, target_key = _pick_plain(npz, DATA_KEYS), _pick_plain(npz, TARGET_KEYS)
+            if data_key is None or target_key is None:
+                raise ValueError(
+                    f"'{path}' has no LeakPro header and no data/target arrays (looked for {DATA_KEYS} and "
+                    f"{TARGET_KEYS}; file has {list(npz.files)})")
+            data_mm, target_mm = _member_memmap(path, npz, data_key), _member_memmap(path, npz, target_key)
+            data = (_row_of(path, data_mm, index, "data"), len(data_mm)) if data_mm is not None else None
+            targets = ((_row_of(path, target_mm, index, "targets"), len(target_mm))
+                       if target_mm is not None else None)
+            params = {}
+    if data is None or targets is None:
+        # A compressed member (never written by save_population): read it the normal way.
+        population = load_population(path)
+        _check_row_index(index, len(population.data))
+        return population.data[index], population.targets[index], population.params
+    if data[1] != targets[1]:
+        raise ValueError(f"'{path}': data has {data[1]} rows but targets has {targets[1]}")
+    return data[0], targets[0], params

@@ -18,6 +18,8 @@ the compatibility check, the audit worker, LeakPro core's ``_load_population``) 
 
 from __future__ import annotations
 
+import os
+import secrets
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
@@ -34,10 +36,12 @@ from leakpro.utils.safe_io import (
     is_legacy_pickle_path,
     load_json,
     load_population,
+    read_population_rows,
     save_json,
     save_population,
 )
 
+from .errors import client_error
 from .inspector import _guess_type
 from .models import DataMeta
 
@@ -125,6 +129,21 @@ def load_dataset(path: Path) -> ArrayDataset:
     return ArrayDataset(data=population.data, targets=population.targets, **params)
 
 
+def read_sample(path: Path, index: int) -> tuple[Any, Any, Optional[list]]:
+    """One raw sample ``(data_row, label, feature_names)`` of a job's dataset, without loading it all.
+
+    The row is memory-mapped out of the population (:func:`leakpro.utils.safe_io.read_population_rows`),
+    so the sample endpoints stay cheap however large the dataset is. Raises ``IndexError`` unless
+    ``0 <= index < n_samples``. ``feature_names`` comes from the same places as in :func:`load_dataset`.
+    """
+    data, target, params = read_population_rows(path, index)
+    feature_names = params.get("feature_names")
+    meta_path = _meta_path(Path(path))
+    if meta_path.exists():
+        feature_names = load_json(meta_path).get("feature_names")
+    return data, target, feature_names
+
+
 def _from_npz(path: Path) -> tuple[Any, Any, dict]:
     """Read an uploaded ``.npz`` (LeakPro population or plain data/targets) without pickle."""
     try:
@@ -172,7 +191,7 @@ def _from_table(path: Path) -> tuple[np.ndarray, np.ndarray, list]:
             df = pd.read_json(path, lines=(suffix == ".jsonl"))
     except Exception as e:  # noqa: BLE001 - pandas/pyarrow raise many types here
         raise HTTPException(status_code=400,
-                            detail=f"Could not parse {suffix} file: {e}") from e
+                            detail=client_error(e, f"Could not parse {suffix} file", path.parent)) from e
 
     if df.shape[1] == 0:
         raise HTTPException(status_code=400, detail="File has no columns.")
@@ -186,7 +205,7 @@ def _from_table(path: Path) -> tuple[np.ndarray, np.ndarray, list]:
     except (TypeError, ValueError) as e:
         raise HTTPException(
             status_code=400,
-            detail=f"Non-numeric feature columns; encode them first ({e}).",
+            detail=client_error(e, "Non-numeric feature columns; encode them first", path.parent),
         ) from e
     return data, targets, list(features.columns)
 
@@ -219,11 +238,22 @@ def convert_upload(src: Path, out_dir: Path) -> Optional[tuple[Path, DataMeta]]:
 
     dataset = ArrayDataset(data=data, targets=targets, feature_names=feature_names)
     dest = out_dir / CONVERTED_NAME
+    # Written under temporary names and renamed into place, so a reader (the sample endpoints, a
+    # training starting) sees the old file or the new one, never one being rewritten.
+    token = secrets.token_hex(4)
+    tmp_population = out_dir / f".{dest.stem}.{token}.tmp.npz"
+    tmp_meta = out_dir / f".{dest.stem}.{token}.tmp.meta.json"
     try:
-        save_population(dest, data, targets, **params)
-        save_json({"feature_names": feature_names}, _meta_path(dest))
+        save_population(tmp_population, data, targets, **params)
+        save_json({"feature_names": feature_names}, tmp_meta)
+        os.replace(tmp_population, dest)
+        os.replace(tmp_meta, _meta_path(dest))
     except (TypeError, ValueError, LegacyPickleFormatError) as e:
-        raise HTTPException(status_code=400, detail=f"Could not store the dataset: {e}") from e
+        raise HTTPException(status_code=400,
+                            detail=client_error(e, "Could not store the dataset", out_dir)) from e
+    finally:
+        tmp_population.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
 
     item_shape = list(data.shape[1:]) if data.ndim > 1 else [1]
     meta = DataMeta(

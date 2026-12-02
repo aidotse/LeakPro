@@ -729,3 +729,126 @@ def test_arrays_roundtrip(tmp_path: Path) -> None:
 def test_save_arrays_rejects_object_arrays(tmp_path: Path) -> None:
     with pytest.raises(UnsupportedPopulationError):
         save_arrays(tmp_path / "x.npz", bad=np.array([{"a": 1}], dtype=object))
+
+
+# ---------------------------------------------------------------------------------------------------
+# read_population_rows: one sample without loading the population (webapp sample endpoints, F-04)
+# ---------------------------------------------------------------------------------------------------
+def _assert_same(a: object, b: object) -> None:
+    if isinstance(a, torch.Tensor):
+        assert isinstance(b, torch.Tensor) and torch.equal(a, b)
+    elif isinstance(a, np.ndarray):
+        assert isinstance(b, np.ndarray) and a.dtype == b.dtype and np.array_equal(a, b)
+    else:
+        assert type(a) is type(b) and a == b
+
+
+def _rows_match_full_load(path: Path) -> None:
+    from leakpro.utils.safe_io import read_population_rows
+
+    full = load_population(path)
+    for i in (0, 1, len(full) - 1):
+        data, target, params = read_population_rows(path, i)
+        _assert_same(full.data[i], data)
+        _assert_same(full.targets[i], target)
+        assert params.keys() == full.params.keys()
+
+
+@pytest.mark.parametrize("make", [
+    # float images as tensors, with an array param and a nested one
+    lambda: (torch.rand(7, 3, 8, 8), torch.arange(7) % 3,
+             {"mean": torch.tensor([0.5, 0.4, 0.3]), "stats": [np.ones(2)], "name": "imgs"}),
+    # tabular numpy floats with int targets
+    lambda: (np.random.rand(9, 5).astype(np.float32), np.arange(9, dtype=np.int64) % 2, {}),
+    # fixed-width string arrays
+    lambda: (np.array(["a", "bb", "ccc", "dddd"]), np.array(["x", "y", "x", "y"]), {}),
+    # ragged token ids (torch) and ragged strings
+    lambda: ([torch.arange(n) for n in (1, 4, 2, 6)], ["one", "three", "", "forty-two"], {}),
+], ids=["float-images", "tabular", "strings", "ragged"])
+def test_read_population_rows_matches_full_load(tmp_path: Path, make: object) -> None:
+    """Rows read through the memory map equal the fully loaded population's rows."""
+    from leakpro.utils import safe_io
+
+    data, targets, params = make()  # type: ignore[operator]
+    path = tmp_path / "pop.npz"
+    save_population(path, data, targets, **params)
+    expected = load_population(path)
+    with mock.patch.object(safe_io, "load_population", side_effect=AssertionError("full load")):
+        for i in range(len(expected)):
+            row, target, _ = safe_io.read_population_rows(path, i)
+            _assert_same(expected.data[i], row)
+            _assert_same(expected.targets[i], target)
+    _rows_match_full_load(path)
+
+
+def test_read_population_rows_plain_npz(tmp_path: Path) -> None:
+    """A plain data/targets .npz (no LeakPro header) is read row by row too."""
+    path = tmp_path / "plain.npz"
+    np.savez(path, x=np.random.rand(6, 4), y=np.arange(6))
+    _rows_match_full_load(path)
+
+
+def test_read_population_rows_members_without_npy_suffix(tmp_path: Path) -> None:
+    """An .npz whose members are named without ".npy" (load_population reads it) is read row by row too."""
+    import io
+    import zipfile
+
+    path = tmp_path / "raw_names.npz"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
+        for name, array in (("data", np.random.rand(6, 4)), ("targets", np.arange(6))):
+            buf = io.BytesIO()
+            np.lib.format.write_array(buf, array, allow_pickle=False)
+            zf.writestr(name, buf.getvalue())
+    _rows_match_full_load(path)
+
+
+@pytest.mark.parametrize("index", [-1, 5, 10**12])
+def test_read_population_rows_out_of_range(tmp_path: Path, index: int) -> None:
+    """Indices outside 0 <= index < n raise IndexError (no negative indexing)."""
+    from leakpro.utils.safe_io import read_population_rows
+
+    path = tmp_path / "pop.npz"
+    save_population(path, np.zeros((5, 2)), np.zeros(5))
+    with pytest.raises(IndexError, match="out of range"):
+        read_population_rows(path, index)
+
+
+def test_read_population_rows_refuses_object_arrays(tmp_path: Path) -> None:
+    """A pickled object member is refused, never unpickled."""
+    from leakpro.utils.safe_io import read_population_rows
+
+    path = tmp_path / "evil.npz"
+    np.savez(path, data=np.array([{"a": 1}, {"b": 2}], dtype=object), targets=np.zeros(2))
+    with pytest.raises(ValueError, match="pickled object arrays"):
+        read_population_rows(path, 0)
+
+
+def test_read_population_rows_compressed_falls_back(tmp_path: Path) -> None:
+    """Compressed members cannot be memory-mapped; the full loader is used instead."""
+    from leakpro.utils import safe_io
+
+    path = tmp_path / "compressed.npz"
+    np.savez_compressed(path, data=np.random.rand(4, 3), targets=np.arange(4))
+    with mock.patch.object(safe_io, "load_population", wraps=safe_io.load_population) as full:
+        _rows_match_full_load(path)
+        assert full.called
+    with pytest.raises(IndexError):
+        safe_io.read_population_rows(path, 4)
+
+
+def test_read_population_rows_truncated_file(tmp_path: Path) -> None:
+    """A member whose header claims more data than the file holds is rejected."""
+    from leakpro.utils.safe_io import read_population_rows
+
+    path = tmp_path / "pop.npz"
+    save_population(path, np.random.rand(50, 10), np.zeros(50))
+    with zipfile.ZipFile(path) as zf:
+        info = zf.getinfo("data.npy")
+    blob = bytearray(path.read_bytes())
+    # Corrupt the stored .npy header's shape so it claims more rows than are stored.
+    old, new = b"'shape': (50, 10)", b"'shape': (99, 10)"
+    at = blob.index(old, info.header_offset)
+    blob[at:at + len(old)] = new
+    path.write_bytes(bytes(blob))
+    with pytest.raises(ValueError, match="truncated"):
+        read_population_rows(path, 0)

@@ -3,23 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import json
-import os
 import logging
-import queue
+import os
 import shutil
+import tempfile
 import threading
+import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from leakpro.schemas import EvalOutput, TrainingOutput
 
@@ -268,20 +273,32 @@ from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json, save_json
 
 from .checker import run_check
-from .dataio import convert_upload, load_dataset
+from .errors import describe_exception
+from .dataio import convert_upload, load_dataset, read_sample
+from . import joblog
+from .joblog import JobLog
+from .security import JOBS_ROOT as SECURITY_JOBS_ROOT
 from .security import (
     ALLOWED_ORIGINS,
+    AUDIT_WORKERS,
+    JOB_TTL_DAYS,
+    LOG_LINES,
+    MAX_QUEUED,
+    UploadLimitMiddleware,
     bearer_from_header,
+    check_free_space,
+    client_error,
     confine,
     origin_is_allowed,
     path_is_protected,
+    redact_paths,
     safe_copy,
-    safe_detail,
     safe_name,
     safe_suffix,
     save_upload,
     startup_banner,
     token_is_valid,
+    user_code_traceback,
 )
 from .models import (
     ArchConfig,
@@ -305,22 +322,28 @@ from .worker import run_audit_job
 
 _logger = logging.getLogger("leakpro.webapp")
 
-# Overridable so containers can point at a mounted volume (docker-compose
-# mounts leakpro_jobs at /data/jobs); default keeps the repo-local layout.
-JOBS_ROOT = Path(os.environ.get("LEAKPRO_WEBAPP_JOBS_DIR")
-                 or Path(__file__).parents[3] / "webapp_jobs")
+# LEAKPRO_WEBAPP_JOBS_DIR (see security.py, which also keeps the path endpoints out of it).
+JOBS_ROOT = SECURITY_JOBS_ROOT
 JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 
 # In-memory job registry  { job_id: { status, created_at, models, ... } }
 _jobs: dict[str, dict[str, Any]] = {}
-# Per-job log queues
-_log_queues: dict[str, queue.Queue] = {}
-_executor = ThreadPoolExecutor(max_workers=4)
-# Training mutates process-global state (sys.stdout capture + log_q.put wrapping),
-# so only one model trains at a time across the whole server. Without this,
-# concurrent _train() threads clobber each other's stdout and cross-write into
-# each other's train.log, and can leave log_q.put pointing at a closed file.
-_train_lock = threading.Lock()
+# Per-job live logs, broadcast to every WebSocket on the job (joblog.JobLog)
+_job_logs: dict[str, JobLog] = {}
+
+# Training and audits get separate pools, so queued trainings can never hold the
+# workers an audit needs. One model trains at a time; LEAKPRO_WEBAPP_AUDIT_WORKERS
+# audits may run at once (default 1).
+_train_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leakpro-train")
+_audit_executor = ThreadPoolExecutor(max_workers=AUDIT_WORKERS, thread_name_prefix="leakpro-audit")
+_EXECUTORS = {"train": _train_executor, "audit": _audit_executor}
+# Futures of submitted work that has not finished: audits keyed by job_id, trainings by
+# "job_id/model_name". A future that has not started can be cancelled.
+_futures: dict[str, Future] = {}
+# Keys waiting for a worker, per pool, in submission order. Guarded by _queue_lock: a
+# worker removes its own key when it starts.
+_waiting: dict[str, list[str]] = {"train": [], "audit": []}
+_queue_lock = threading.Lock()
 
 
 def _job_dir(job_id: str) -> Path:
@@ -333,32 +356,211 @@ def _get_job(job_id: str) -> dict:
     return _jobs[job_id]
 
 
+def _job_status(job: dict) -> JobStatus:
+    """The job's status as an enum (the worker thread stores plain strings)."""
+    try:
+        return JobStatus(job.get("status", JobStatus.pending))
+    except ValueError:
+        return JobStatus.pending
+
+
+async def _store_upload(file: UploadFile, dest: Path) -> None:
+    """Copy a received upload into the job directory, keeping the free-space reserve (507 otherwise)."""
+    check_free_space(file.size or 0, [dest.parent])
+    await run_in_threadpool(save_upload, file.file, dest)
+
+
+async def _store_copy(src: Path, dest: Path) -> None:
+    """Copy a server-side file into the job directory, keeping the free-space reserve (507 otherwise)."""
+    check_free_space(src.stat().st_size, [dest.parent])
+    await run_in_threadpool(safe_copy, src, dest)
+
+
+# One lock per job around storing and converting its dataset: convert_upload rewrites
+# data_converted.npz and its meta file, and the job's data_path / data_meta must describe the file
+# that ends up on disk, so two uploads (or data-path calls) on one job run one after the other.
+_data_locks: dict[str, threading.Lock] = {}
+
+
+def _data_lock(job_id: str) -> threading.Lock:
+    with _save_locks_guard:
+        return _data_locks.setdefault(job_id, threading.Lock())
+
+
+_UNSUPPORTED_DATA_FORMAT = (
+    "Unsupported dataset format. Upload .npz (data + targets), .npy, .csv, .json, .jsonl or .parquet."
+)
+
+
+def _convert_dataset(job_id: str, src: Path, context: str, upload: UploadFile | None = None) -> DataMeta:
+    """Store ``upload`` at ``src`` (if given), convert ``src`` into the job's dataset and record it.
+
+    Runs in a worker thread, under the job's data lock from the store to the save of the job state.
+    """
+    job = _get_job(job_id)
+    job_dir = _job_dir(job_id)
+    with _data_lock(job_id):
+        if upload is not None:
+            save_upload(upload.file, src)
+        try:
+            converted = convert_upload(src, job_dir)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=client_error(e, context, job_dir)) from e
+        if converted is None:
+            raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
+        dest, meta = converted
+        job["data_path"] = str(dest)
+        job["data_meta"] = meta.model_dump()
+        _save_job(job_id)
+    return meta
+
+
+def _submit(kind: str, key: str, fn: Any) -> int:
+    """Queue ``fn`` on the ``kind`` pool under ``key``; return its 1-based queue position.
+
+    Raises 429 when LEAKPRO_WEBAPP_MAX_QUEUED tasks of that kind are already waiting.
+    """
+    with _queue_lock:
+        waiting = _waiting[kind]
+        if len(waiting) >= MAX_QUEUED:
+            raise HTTPException(
+                status_code=429,
+                detail=f"{MAX_QUEUED} {'trainings' if kind == 'train' else 'audits'} are already waiting; "
+                       "try again when one has started.")
+        waiting.append(key)
+        position = len(waiting)
+
+    def _run() -> None:
+        with _queue_lock:
+            if key in _waiting[kind]:
+                _waiting[kind].remove(key)
+        try:
+            fn()
+        except BaseException:  # noqa: BLE001 - the task sets its own final status; never lose the error
+            _logger.exception("Unhandled error in %s task %s", kind, key)
+
+    def _forget(done: Future) -> None:
+        with _queue_lock:
+            if _futures.get(key) is done:
+                del _futures[key]
+
+    future = _EXECUTORS[kind].submit(_run)
+    with _queue_lock:
+        _futures[key] = future
+    future.add_done_callback(_forget)
+    return position
+
+
+def _queue_position(kind: str, key: str) -> int | None:
+    """1-based position of ``key`` among the tasks waiting for a ``kind`` worker, or None."""
+    with _queue_lock:
+        waiting = _waiting[kind]
+        return waiting.index(key) + 1 if key in waiting else None
+
+
+def _cancel_waiting(kind: str, key: str) -> bool | None:
+    """Cancel a task that has not started: True if cancelled, False if it is running, None if unknown."""
+    future = _futures.get(key)
+    if future is None:
+        return None
+    if not future.cancel():
+        return False
+    with _queue_lock:
+        if key in _waiting[kind]:
+            _waiting[kind].remove(key)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Job state persistence — survives backend restarts
 # ---------------------------------------------------------------------------
 
+# The event loop and worker threads both save a job (e.g. /train saves right after submitting while
+# an idle worker already marks it training). Each save takes a number under the job's lock, then
+# serialises and writes a temporary file without the lock, and renames it over state.json under the
+# lock only if no later-numbered save got there first. A later save started after every change it
+# must record, so state.json always ends with the newest state, and the lock is only ever held for a
+# rename: the event loop never waits on another thread's serialisation.
+_save_locks: dict[str, threading.Lock] = {}
+_save_locks_guard = threading.Lock()
+_save_numbers = itertools.count(1)
+_saved_number: dict[str, int] = {}  # per job, the number of the save now in state.json
+
+
+def _save_lock(job_id: str) -> threading.Lock:
+    with _save_locks_guard:
+        return _save_locks.setdefault(job_id, threading.Lock())
+
+
 def _save_job(job_id: str) -> None:
-    """Write job state to state.json so it survives backend restarts."""
+    """Write job state to state.json so it survives backend restarts (blocking: see _save_job_async).
+
+    The state is written to a temporary file in the job directory and renamed over state.json, so a
+    reader or a crash never sees a half-written file, and an older snapshot never replaces a newer one.
+    """
     job = _jobs.get(job_id)
     if job is None:
         return
-    state_path = _job_dir(job_id) / "state.json"
-    serializable: dict[str, Any] = {}
-    for k, v in job.items():
-        if isinstance(v, JobStatus):
-            serializable[k] = v.value
-        elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
-            serializable[k] = v
+    lock = _save_lock(job_id)
+    with lock:
+        # Last change to the job: LEAKPRO_WEBAPP_JOB_TTL_DAYS expires jobs by this.
+        job["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
+        number = next(_save_numbers)
+    job_dir = _job_dir(job_id)
+    tmp_path: str | None = None
     try:
-        with open(state_path, "w") as f:
-            json.dump(serializable, f, indent=2)
+        serializable: dict[str, Any] = {}
+        for k, v in list(job.items()):
+            if isinstance(v, JobStatus):
+                serializable[k] = v.value
+            elif isinstance(v, (str, int, float, bool, list, dict, type(None))):
+                serializable[k] = v
+        # No indent: only then does json use its C encoder; with indent it falls back to the
+        # pure-Python one, several times slower on jobs with large audit results.
+        text = json.dumps(serializable, separators=(",", ":"))
+        fd, tmp_path = tempfile.mkstemp(dir=job_dir, prefix=".state.", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        with lock:
+            if number > _saved_number.get(job_id, 0):
+                os.replace(tmp_path, job_dir / "state.json")
+                _saved_number[job_id] = number
+                tmp_path = None
     except Exception:
-        pass  # Never crash a request just because we couldn't save
+        _logger.warning("Could not save the state of job %s", job_id, exc_info=True)
+        # Never crash a request just because we couldn't save
+    finally:
+        if tmp_path is not None:  # failed, or a newer save is already in place
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+async def _save_job_async(job_id: str) -> None:
+    """:func:`_save_job` for request handlers: serialising a job with large results is slow, so a thread does it."""
+    await run_in_threadpool(_save_job, job_id)
+
+
+def _write_train_log_only(log_file: Any, text: str) -> None:
+    """Append ``text`` (e.g. a full traceback) to a model's train.log on disk, never to the log stream."""
+    if log_file is None:
+        return
+    try:
+        log_file.write(text if text.endswith("\n") else text + "\n")
+        log_file.flush()
+    except (OSError, ValueError):
+        pass  # a closed or unwritable log file must not mask the original error
 
 
 def _load_jobs() -> None:
     """On startup, restore all persisted jobs from state.json files."""
     for job_dir in JOBS_ROOT.iterdir():
+        if job_dir.name.startswith(_DELETED_PREFIX):
+            # A deleted job whose files could not all be removed at the time: finish the removal.
+            if job_dir.is_dir() and not job_dir.is_symlink():
+                shutil.rmtree(job_dir, ignore_errors=True)
+            continue
         if not job_dir.is_dir():
             continue
         state_path = job_dir / "state.json"
@@ -377,20 +579,145 @@ def _load_jobs() -> None:
             if state.get("status") == JobStatus.running:
                 state["status"] = JobStatus.failed
                 state["error"] = "Backend restarted during job"
+            # A queued audit never started, so nothing ran: it can simply be started again.
+            elif state.get("status") == JobStatus.queued:
+                state["status"] = JobStatus.pending
+            # Trainings that were queued or in progress will never finish now.
+            for model in state.get("models", []):
+                if isinstance(model, dict) and model.get("status") in ("queued", "training"):
+                    model["status"] = "error"
+                    model["error"] = "Backend restarted before training finished"
+            # Jobs saved before updated_at existed: the last write of state.json is the last change.
+            if not state.get("updated_at"):
+                state["updated_at"] = datetime.fromtimestamp(state_path.stat().st_mtime, tz=timezone.utc).isoformat()
             _jobs[job_id] = state
-            _log_queues[job_id] = queue.Queue()
+            _job_logs[job_id] = JobLog(LOG_LINES, job_dir=job_dir)
         except Exception:
             pass  # Skip corrupted state files
+
+
+def _job_busy(job_id: str) -> bool:
+    """True while the job's audit or any of its trainings is queued or running."""
+    if _job_status(_jobs.get(job_id, {})) in (JobStatus.queued, JobStatus.running):
+        return True
+    with _queue_lock:
+        return any(key == job_id or key.startswith(f"{job_id}/") for key, f in _futures.items() if not f.done())
+
+
+# Prefix of a deleted job's directory while its files are removed; _load_jobs never restores one.
+_DELETED_PREFIX = ".deleted-"
+
+
+async def _delete_job(job_id: str) -> None:
+    """Forget a job and remove its directory (uploads, models, results). The caller checks it is idle.
+
+    The directory is first renamed to ``.deleted-<id>-<random>`` and the job forgotten, both on the
+    event loop, so no request can reach the job while its files go and a failed removal can never
+    bring the job back: what is left of a tombstone is removed at the next startup. Only a failed
+    rename (the job stays as it was) raises.
+    """
+    job_dir = _job_dir(job_id)
+    # The id comes from the URL (or a directory name): only ever a direct child of JOBS_ROOT.
+    if safe_name(job_id, "job_id") != job_id or job_dir.resolve().parent != JOBS_ROOT.resolve():
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    tombstone = None
+    if job_dir.is_dir() and not job_dir.is_symlink():
+        tombstone = JOBS_ROOT / f"{_DELETED_PREFIX}{job_id}-{uuid.uuid4().hex[:8]}"
+        job_dir.rename(tombstone)
+    _jobs.pop(job_id, None)
+    _job_logs.pop(job_id, None)
+    with _save_locks_guard:
+        _save_locks.pop(job_id, None)
+        _data_locks.pop(job_id, None)
+        _saved_number.pop(job_id, None)
+    if tombstone is not None:
+        try:
+            await run_in_threadpool(shutil.rmtree, tombstone)
+        except OSError:
+            _logger.warning("Could not remove all files of deleted job %s (%s); retrying at the next startup",
+                            job_id, tombstone.name, exc_info=True)
+
+
+async def _expire_jobs() -> list[str]:
+    """Delete idle jobs not updated for LEAKPRO_WEBAPP_JOB_TTL_DAYS days (nothing if it is 0 / unset)."""
+    if JOB_TTL_DAYS <= 0:
+        return []
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(days=JOB_TTL_DAYS)
+    expired = []
+    for job_id, job in list(_jobs.items()):
+        try:
+            updated = datetime.fromisoformat(job.get("updated_at") or job.get("created_at") or "")
+        except ValueError:
+            continue  # no usable timestamp: never guess
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if updated >= cutoff or _job_busy(job_id):
+            continue
+        try:
+            await _delete_job(job_id)
+        except Exception:  # noqa: BLE001 - one bad job must not stop the sweep
+            _logger.exception("Could not delete expired job %s", job_id)
+            continue
+        _logger.info("Deleted job %s: not updated since %s (LEAKPRO_WEBAPP_JOB_TTL_DAYS=%g)",
+                     job_id, updated.isoformat(), JOB_TTL_DAYS)
+        expired.append(job_id)
+    return expired
+
+
+async def _expire_jobs_hourly() -> None:
+    """Run the TTL sweep at startup and then every hour."""
+    while True:
+        try:
+            await _expire_jobs()
+        except Exception:  # noqa: BLE001 - keep sweeping
+            _logger.exception("Job expiry sweep failed")
+        await asyncio.sleep(3600)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     _load_jobs()
+    # Route print() output of training/audit threads to their own job's log (see joblog.py).
+    joblog.install()
+    # Spool multipart uploads on the jobs volume, where the upload cap and the free-space reserve
+    # apply, instead of the system temp dir (often a RAM-backed tmpfs). TMPDIR still wins if set.
+    previous_tempdir = tempfile.tempdir
+    if not os.environ.get("TMPDIR"):
+        spool = JOBS_ROOT / ".tmp"
+        spool.mkdir(parents=True, exist_ok=True)
+        tempfile.tempdir = str(spool)
+    expiry = asyncio.create_task(_expire_jobs_hourly()) if JOB_TTL_DAYS > 0 else None
     _logger.info("\n%s", startup_banner())
-    yield
+    try:
+        yield
+    finally:
+        if expiry is not None:
+            expiry.cancel()
+        tempfile.tempdir = previous_tempdir
+        joblog.uninstall()
 
 
 app = FastAPI(title="LeakPro Webapp API", version="0.1.0", lifespan=lifespan)
+
+
+@app.exception_handler(HTTPException)
+async def _redact_http_exception(request: Request, exc: HTTPException):
+    """Pass every HTTPException detail through the path redaction before it reaches the client.
+
+    Details we write ourselves are kept as they are, but some embed a path (safe_io and
+    load_population messages quote '{path}'); paths inside the request's job directory become
+    relative, every other absolute path becomes "<server path>".
+    """
+    if isinstance(exc.detail, str):
+        parts = request.url.path.split("/")
+        job_id = parts[2] if len(parts) > 2 and parts[1] == "jobs" and parts[2] in _jobs else None
+        exc.detail = redact_paths(exc.detail, _job_dir(job_id) if job_id else None)
+    return await http_exception_handler(request, exc)
+
+
+# Upload cap enforced while the body is received. Middleware added later wraps it, so the
+# authentication middleware below runs first: unauthenticated uploads get 401, never 413.
+app.add_middleware(UploadLimitMiddleware)
 
 
 @app.middleware("http")
@@ -463,8 +790,8 @@ async def create_job() -> JobSummary:
         "created_at": datetime.now(tz=timezone.utc).isoformat(),
         "models": [],
     }
-    _log_queues[job_id] = queue.Queue()
-    _save_job(job_id)
+    _job_logs[job_id] = JobLog(LOG_LINES, job_dir=_job_dir(job_id))
+    await _save_job_async(job_id)
     return JobSummary(job_id=job_id, status=JobStatus.pending,
                       created_at=_jobs[job_id]["created_at"])
 
@@ -472,66 +799,52 @@ async def create_job() -> JobSummary:
 @app.get("/jobs/{job_id}/status")
 async def get_status(job_id: str) -> dict:
     job = _get_job(job_id)
-    return {"job_id": job_id, "status": job["status"], "error": job.get("error")}
+    # log_seq: where the job's log stands now (a ?since= for following work started elsewhere).
+    return {"job_id": job_id, "status": job["status"], "error": job.get("error"),
+            "queue_position": _queue_position("audit", job_id), "log_seq": _job_logs[job_id].seq}
+
+
+@app.delete("/jobs/{job_id}")
+async def delete_job(job_id: str) -> dict:
+    """Delete a job and everything stored for it (uploads, models, results, logs).
+
+    409 while its audit or a training is queued or running: cancel it or wait for it first.
+    """
+    _get_job(job_id)
+    if _job_busy(job_id):
+        raise HTTPException(status_code=409,
+                            detail="The job has an audit or training queued or running; cancel it or wait.")
+    await _delete_job(job_id)
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
 # Step 1 — Upload dataset
 # ---------------------------------------------------------------------------
 
-_UNSUPPORTED_DATA_FORMAT = (
-    "Unsupported dataset format. Upload .npz (data + targets), .npy, .csv, .json, .jsonl or .parquet."
-)
-
-
 @app.post("/jobs/{job_id}/upload/data", response_model=DataMeta)
 async def upload_data(job_id: str, file: UploadFile) -> DataMeta:
-    job = _get_job(job_id)
+    _get_job(job_id)
     dest = _job_dir(job_id) / f"data{safe_suffix(file.filename)}"
-    save_upload(file.file, dest)
+    check_free_space(file.size or 0, [dest.parent])
     # Safe formats (.npz/.parquet/.csv/...) are converted here, at the trust
     # boundary, into a server-generated population .npz. Nothing is ever
     # unpickled; .pkl uploads are rejected by convert_upload.
-    try:
-        converted = convert_upload(dest, _job_dir(job_id))
-    except HTTPException:
-        raise
-    except Exception as e:
-        _logger.exception("convert_upload failed for job %s", job_id)
-        raise HTTPException(status_code=400,
-                            detail=safe_detail(e, "Failed to convert upload")) from e
-    if converted is None:
-        raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
-    dest, meta = converted
-    job["data_path"] = str(dest)
-    job["data_meta"] = meta.model_dump()
-    _save_job(job_id)
-    return meta
+    return await run_in_threadpool(_convert_dataset, job_id, dest, "Failed to convert upload", file)
 
 
 @app.post("/jobs/{job_id}/data-path", response_model=DataMeta)
 async def set_data_path(job_id: str, body: dict) -> DataMeta:
     """Use a dataset already on the server by absolute path."""
-    job = _get_job(job_id)
+    _get_job(job_id)
     path = confine(body.get("path", ""))
     if not path.exists():
         raise HTTPException(status_code=400, detail="Path does not exist")
     if not path.is_file():
         raise HTTPException(status_code=400, detail="Path is not a file")
-    try:
-        converted = convert_upload(path, _job_dir(job_id))
-        if converted is None:
-            raise HTTPException(status_code=400, detail=_UNSUPPORTED_DATA_FORMAT)
-        path, meta = converted
-    except HTTPException:
-        raise
-    except Exception as e:
-        _logger.exception("inspect failed for job %s", job_id)
-        raise HTTPException(status_code=400, detail=safe_detail(e, "Failed to inspect file")) from e
-    job["data_path"] = str(path)
-    job["data_meta"] = meta.model_dump()
-    _save_job(job_id)
-    return meta
+    # The conversion writes a copy of the dataset into the job directory.
+    check_free_space(path.stat().st_size, [_job_dir(job_id)])
+    return await run_in_threadpool(_convert_dataset, job_id, path, "Failed to inspect file")
 
 
 @app.post("/jobs/{job_id}/upload/dataset-handler")
@@ -539,7 +852,7 @@ async def upload_dataset_handler(job_id: str, file: UploadFile) -> dict:
     """Upload a custom dataset_handler.py defining UserDataset."""
     _get_job(job_id)
     dest = _job_dir(job_id) / "dataset_handler.py"
-    save_upload(file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -553,7 +866,7 @@ async def set_dataset_handler_path(job_id: str, body: dict) -> dict:
     if not path.suffix == ".py":
         raise HTTPException(status_code=400, detail="Path must point to a .py file")
     dest = _job_dir(job_id) / "dataset_handler.py"
-    safe_copy(path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -565,7 +878,7 @@ async def set_dataset_handler_path(job_id: str, body: dict) -> dict:
 async def set_handler_config(job_id: str, config: HandlerConfig) -> dict:
     job = _get_job(job_id)
     job["handler_config"] = config.model_dump()
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -577,7 +890,7 @@ async def set_handler_config(job_id: str, config: HandlerConfig) -> dict:
 async def upload_arch(job_id: str, file: UploadFile) -> dict:
     _get_job(job_id)
     dest = _job_dir(job_id) / "arch.py"
-    save_upload(file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -589,7 +902,7 @@ async def set_arch_path(job_id: str, body: dict) -> dict:
         raise HTTPException(status_code=400, detail="Path does not exist")
     # Copy into job dir
     dest = _job_dir(job_id) / "arch.py"
-    safe_copy(path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -597,7 +910,7 @@ async def set_arch_path(job_id: str, body: dict) -> dict:
 async def upload_handler(job_id: str, file: UploadFile) -> dict:
     _get_job(job_id)
     dest = _job_dir(job_id) / "handler.py"
-    save_upload(file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "filename": file.filename}
 
 
@@ -608,7 +921,7 @@ async def set_handler_path(job_id: str, body: dict) -> dict:
     if not path.exists():
         raise HTTPException(status_code=400, detail="Path does not exist")
     dest = _job_dir(job_id) / "handler.py"
-    safe_copy(path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "filename": path.name}
 
 
@@ -620,7 +933,7 @@ async def set_arch_config(job_id: str, config: ArchConfig) -> dict:
     if config.preset and config.preset in _PRESET_ARCHS:
         arch_dest = _job_dir(job_id) / "arch.py"
         arch_dest.write_text(_PRESET_ARCHS[config.preset])
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -634,7 +947,7 @@ async def upload_weights(job_id: str, model_name: str, file: UploadFile) -> dict
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_MODEL_FILE
-    save_upload(file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -644,7 +957,7 @@ async def upload_model_metadata(job_id: str, model_name: str, file: UploadFile) 
     model_dir = _job_dir(job_id) / "models" / safe_name(model_name, "model_name")
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_METADATA_FILE
-    save_upload(file.file, dest)
+    await _store_upload(file, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -659,7 +972,7 @@ async def set_model_metadata_path(job_id: str, body: dict) -> dict:
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_METADATA_FILE
-    safe_copy(path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -678,7 +991,7 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
                 "error": "The metadata file is not valid JSON. Upload model_metadata.json (LeakPro no longer "
                          "reads model_metadata.pkl; see MIGRATING_FROM_PICKLE.md)."}
     try:
-        load_json(meta_path, MIAMetaDataSchema)
+        await run_in_threadpool(load_json, meta_path, MIAMetaDataSchema)  # up to the upload cap in size
         return {"ok": True, "present_fields": required, "missing_fields": [], "invalid_fields": []}
     except UnicodeDecodeError:
         # Binary content, e.g. an old pickled model_metadata.pkl: not even text.
@@ -692,7 +1005,8 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
         located = [err for err in errors if err.get("loc")]
         if not located:  # only document-level errors (e.g. the top level is not an object)
             return {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
-                    "error": safe_detail(e, "Metadata is not a JSON object with the expected fields")}
+                    "error": client_error(e, "Metadata is not a JSON object with the expected fields",
+                                          _job_dir(job_id))}
         # A top-level field is missing only if pydantic says so for the field itself; an error deeper in a
         # field that is present (train_result.accuracy = 1.2) or an unknown extra key makes it invalid.
         missing_set = {str(err["loc"][0]) for err in located if err.get("type") == "missing" and len(err["loc"]) == 1}
@@ -704,11 +1018,11 @@ async def validate_model_metadata(job_id: str, model_name: str) -> dict:
             f"invalid: {', '.join(invalid)}" if invalid else "") if part)
         return {"ok": False, "present_fields": [k for k in required if k not in missing_set],
                 "missing_fields": missing, "invalid_fields": invalid,
-                "error": safe_detail(e, f"Metadata fields {summary}")}
+                "error": client_error(e, f"Metadata fields {summary}", _job_dir(job_id))}
     except Exception as e:
-        _logger.exception("metadata validation failed for job %s", job_id)
         return {"ok": False, "present_fields": [], "missing_fields": required, "invalid_fields": [],
-                "error": safe_detail(e, "Failed to read metadata (expected model_metadata.json)")}
+                "error": client_error(e, "Failed to read metadata (expected model_metadata.json)",
+                                      _job_dir(job_id))}
 
 
 @app.post("/jobs/{job_id}/weights-path")
@@ -721,7 +1035,7 @@ async def set_weights_path(job_id: str, body: dict) -> dict:
     model_dir = _job_dir(job_id) / "models" / model_name
     model_dir.mkdir(exist_ok=True)
     dest = model_dir / TARGET_MODEL_FILE
-    safe_copy(path, dest)
+    await _store_copy(path, dest)
     return {"ok": True, "path": str(dest)}
 
 
@@ -742,7 +1056,9 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
         raise HTTPException(status_code=400, detail="No architecture file found. Please upload arch.py or provide a server path before validating.")
 
     data_path_str = job.get("data_path")
-    result = run_check(
+    # The check runs a subprocess for up to 60 s: in a worker thread, so the API stays responsive.
+    result = await run_in_threadpool(
+        run_check,
         arch_path=arch_path,
         weights_path=weights_path if weights_path.exists() else None,
         data_shape=data_shape,
@@ -755,7 +1071,8 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
         _train_acc, _test_acc = None, None
         try:
             # Plain JSON (F-03: this used to unpickle the uploaded file in the server process).
-            _meta = load_json(job_dir / "models" / model_name / TARGET_METADATA_FILE, MIAMetaDataSchema)
+            _meta = await run_in_threadpool(
+                load_json, job_dir / "models" / model_name / TARGET_METADATA_FILE, MIAMetaDataSchema)
             _train_acc = float(_meta.train_result.accuracy)
             _test_acc = float(_meta.test_result.accuracy)
         except Exception:  # noqa: BLE001 - missing or invalid metadata just leaves the accuracies unknown
@@ -771,7 +1088,7 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
         })
     elif result.ok:
         existing["status"] = "ready"
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return result
 
 
@@ -781,10 +1098,14 @@ async def check_compat(job_id: str, model_name: str) -> CompatResult:
 
 @app.delete("/jobs/{job_id}/models/{model_name}")
 async def remove_model(job_id: str, model_name: str) -> dict:
-    """Remove a model entry from the job state."""
+    """Remove a model entry from the job state (409 while it is queued or training: cancel it first)."""
     job = _get_job(job_id)
+    training = _futures.get(f"{job_id}/{model_name}")
+    if training is not None and not training.done():
+        raise HTTPException(status_code=409,
+                            detail=f"Model {model_name} is queued or training; cancel it or wait for it first.")
     job["models"] = [m for m in job.get("models", []) if m["name"] != model_name]
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -798,29 +1119,37 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
     job = _get_job(job_id)
     # params.name becomes a directory created with parents=True further down.
     params.name = safe_name(params.name, "name")
-    log_q = _log_queues[job_id]
+    key = f"{job_id}/{params.name}"
+    running = _futures.get(key)
+    if running is not None and not running.done():
+        raise HTTPException(status_code=409, detail=f"Model {params.name} is already queued or training")
+    log_q = _TrainLog(_job_logs[job_id])
+
+    model_entry = {
+        "name": params.name,
+        "source": "trained",
+        "target_folder": str(_job_dir(job_id) / "models" / params.name),
+        "dpsgd": params.dpsgd,
+        # Store the effective epsilon (default 5.0) so the UI never shows
+        # "ε=undefined" when DP-SGD is enabled without an explicit value.
+        "target_epsilon": (params.target_epsilon or 5.0) if params.dpsgd else params.target_epsilon,
+        "train_params": params.model_dump(),
+        "status": "queued",
+    }
 
     def _train() -> None:
-        import io
         import re
         import sys as _sys
 
-        # Capture all print() / tqdm output into the log queue
-        class _StdoutCapture(io.TextIOBase):
-            def write(self, s: str) -> int:  # noqa: D102
-                line = s.strip()
-                if line:
-                    log_q.put(line)
-                return len(s)
-            def flush(self) -> None:  # noqa: D102
-                pass
-
-        old_stdout = _sys.stdout
+        _train_thread = threading.get_ident()
         _train_log_file = None  # default so the finally below never NameErrors
-        # Serialize: stdout + log_q.put patching mutate process-global state.
-        _train_lock.acquire()
-        _orig_log_q_put = log_q.put  # capture the real put while holding the lock
-        _sys.stdout = _StdoutCapture()
+        _orig_tqdm = None
+        model_entry["status"] = "training"
+        _save_job(job_id)
+        log_q.put(f"__TRAIN_START__{params.name}")
+        # print() output of this thread (the training loop, a custom handler.py) goes to this
+        # job's log; other threads' output is unaffected (see joblog.py).
+        joblog.set_sink(log_q.put)
 
         try:
             log_q.put(f"[train] Starting: {params.name}  ({params.epochs} epochs, lr={params.learning_rate})")
@@ -832,29 +1161,10 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             target_folder = job_dir / "models" / params.name
             target_folder.mkdir(parents=True, exist_ok=True)
 
-            # Save training log to file
+            # Save training log to file: from here on every plain log line also goes to train.log.
             _train_log_path = target_folder / "train.log"
             _train_log_file = open(_train_log_path, "w")
-            def _log_and_save(msg):
-                _orig_log_q_put(msg)
-                if not msg.startswith("__"):
-                    _train_log_file.write(msg + "\n")
-                    _train_log_file.flush()
-            log_q.put = _log_and_save
-
-            model_entry = {
-                "name": params.name,
-                "source": "trained",
-                "target_folder": str(target_folder),
-                "dpsgd": params.dpsgd,
-                # Store the effective epsilon (default 5.0) so the UI never shows
-                # "ε=undefined" when DP-SGD is enabled without an explicit value.
-                "target_epsilon": (params.target_epsilon or 5.0) if params.dpsgd else params.target_epsilon,
-                "train_params": params.model_dump(),
-                "status": "training",
-            }
-            job["models"] = [m for m in job.get("models", []) if m["name"] != params.name]
-            job["models"].append(model_entry)
+            log_q.file = _train_log_file
 
             # ── Load CIFAR dataset & model, run training ────────────────────
             cifar_dir = leakpro_root / "examples" / "mia" / "cifar"
@@ -1022,8 +1332,7 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 save_json(_dpsgd_meta, _dpsgd_path)
                 log_q.put(f"[train] DP-SGD config saved (ε={_dpsgd_meta['target_epsilon']}, δ={_dpsgd_meta['target_delta']}, max_grad_norm={_dpsgd_meta['max_grad_norm']})")
 
-            # Monkey-patch tqdm to emit __PROGRESS__ markers
-            _orig_tqdm = None
+            # Monkey-patch tqdm to emit __PROGRESS__ markers (restored in the finally below)
             try:
                 import tqdm as _tqdm_mod
                 _OrigTqdm = _tqdm_mod.tqdm
@@ -1031,10 +1340,11 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 class _ProgressTqdm(_OrigTqdm):
                     def __init__(self, *a, **kw):
                         super().__init__(*a, **kw)
-                        # Parse "Epoch X/Y" from desc
+                        # Parse "Epoch X/Y" from desc. The patch is process-wide, so only this
+                        # training thread reports progress (an audit running meanwhile does not).
                         desc = kw.get("desc", "")
                         m = re.search(r"Epoch\s+(\d+)/(\d+)", desc or "")
-                        if m:
+                        if m and threading.get_ident() == _train_thread:
                             log_q.put(f"__PROGRESS__{params.name}|{m.group(1)}|{m.group(2)}")
 
                 _tqdm_mod.tqdm = _ProgressTqdm
@@ -1068,10 +1378,6 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 )
                 test_eval = _default_eval(test_loader, result.model, criterion, binary=_is_binary)
 
-            # Restore tqdm
-            if _orig_tqdm:
-                _orig_tqdm[0].tqdm = _orig_tqdm[1]
-
             # Save trained model
             import json as _json
             from leakpro import LeakPro  # noqa: PLC0415
@@ -1093,8 +1399,10 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 LeakPro.save_mia_metadata(metadata, target_folder)
                 log_q.put(f"[train] {TARGET_METADATA_FILE} saved  (train={len(train_indices_list)}, test={len(test_indices_list)})")
             except Exception as _meta_err:  # noqa: BLE001
-                import traceback as _tb
-                log_q.put(f"[train] WARNING: could not save {TARGET_METADATA_FILE}: {_meta_err}\n{_tb.format_exc()}")
+                # The log stream gets the cleaned error; train.log on disk keeps the full traceback.
+                log_q.put("[train] WARNING: " + client_error(
+                    _meta_err, f"could not save {TARGET_METADATA_FILE}", job_dir))
+                _write_train_log_only(_train_log_file, traceback.format_exc())
             train_acc = None
             test_acc = None
             loss_history: list = []
@@ -1130,22 +1438,79 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 "test_loss_final": test_loss,
             }))
 
-        except Exception as e:  # noqa: BLE001
-            import traceback
-            model_entry = next((m for m in job.get("models", []) if m["name"] == params.name), {})
+        # BaseException: a sys.exit() in uploaded code must not leave the model "training" for good.
+        except BaseException as e:  # noqa: BLE001
             model_entry["status"] = "error"
             _save_job(job_id)
-            log_q.put(f"[train] FAILED {params.name}: {e}\n{traceback.format_exc()}")
+            # The log stream shows only the frames in the operator's own code (arch.py, handler.py);
+            # train.log on disk and the server log keep the full traceback.
+            report = user_code_traceback(e, _job_dir(job_id), f"[train] FAILED {params.name}")
+            for line in report.splitlines():
+                log_q.put(line)
+            _write_train_log_only(_train_log_file, traceback.format_exc())
+            if not isinstance(e, (Exception, SystemExit)):
+                raise
         finally:
-            _sys.stdout = old_stdout
-            log_q.put = _orig_log_q_put
+            joblog.set_sink(None)
+            if _orig_tqdm:
+                _orig_tqdm[0].tqdm = _orig_tqdm[1]
+            log_q.file = None
             if _train_log_file is not None:
                 _train_log_file.close()
-            _train_lock.release()
-            log_q.put("__TRAIN_DONE__")
+            # The model name and outcome let the UI settle each model of a batch on its own.
+            log_q.put(f"__TRAIN_DONE__{params.name}|{model_entry.get('status', 'error')}")
 
-    _executor.submit(_train)
-    return {"ok": True, "model_name": params.name}
+    # Register the model as queued before submitting, so the worker always finds its entry.
+    previous_models = job.get("models", [])
+    job["models"] = [m for m in previous_models if m["name"] != params.name] + [model_entry]
+    # Every line of this training comes after log_seq: the UI streams from there (?since=).
+    log_seq = _job_logs[job_id].seq
+    try:
+        position = _submit("train", key, _train)
+    except HTTPException:
+        job["models"] = previous_models
+        raise
+    await _save_job_async(job_id)
+    return {"ok": True, "model_name": params.name, "status": "queued", "queue_position": position,
+            "log_seq": log_seq}
+
+
+class _TrainLog:
+    """A training's log writer: every line goes to the job's log stream, plain lines also to train.log."""
+
+    def __init__(self, q: JobLog) -> None:
+        self._q = q
+        self.file: Any = None  # the open train.log, once the model folder exists
+
+    def put(self, msg: str) -> None:
+        self._q.put(msg)
+        if self.file is not None and not msg.startswith("__"):
+            try:
+                self.file.write(msg + "\n")
+                self.file.flush()
+            except (OSError, ValueError):
+                pass  # an unwritable train.log must not stop the training
+
+
+@app.post("/jobs/{job_id}/models/{model_name}/cancel")
+async def cancel_training(job_id: str, model_name: str) -> dict:
+    """Cancel a training that is still waiting for the training worker (409 once it has started)."""
+    job = _get_job(job_id)
+    model_name = safe_name(model_name, "model_name")
+    cancelled = _cancel_waiting("train", f"{job_id}/{model_name}")
+    if cancelled is False:
+        raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
+    if cancelled is None:
+        raise HTTPException(status_code=409, detail=f"Model {model_name} is not queued for training.")
+    for model in job.get("models", []):
+        if model["name"] == model_name:
+            model["status"] = "error"
+            model["error"] = "cancelled"
+    await _save_job_async(job_id)
+    log_q = _job_logs[job_id]
+    log_q.put(f"[train] Cancelled before it started: {model_name}")
+    log_q.put(f"__TRAIN_DONE__{model_name}|cancelled")
+    return {"ok": True, "model_name": model_name, "status": "error"}
 
 
 # ---------------------------------------------------------------------------
@@ -1174,7 +1539,7 @@ async def set_attack_config(job_id: str, configs: list[ModelAttackConfig]) -> di
     for model in job.get("models", []):
         if model["name"] in cfg_map:
             model["attacks"] = [a.model_dump() for a in cfg_map[model["name"]]]
-    _save_job(job_id)
+    await _save_job_async(job_id)
     return {"ok": True}
 
 
@@ -1185,15 +1550,45 @@ async def set_attack_config(job_id: str, configs: list[ModelAttackConfig]) -> di
 @app.post("/jobs/{job_id}/start")
 async def start_audit(job_id: str) -> dict:
     job = _get_job(job_id)
-    if job["status"] == JobStatus.running:
-        raise HTTPException(status_code=409, detail="Audit already running")
-    # Claim the job synchronously: the worker only sets `running` once it starts,
-    # so without this, rapid repeat calls all pass the check and all get queued.
-    job["status"] = JobStatus.running
-    _save_job(job_id)
-    log_q = _log_queues[job_id]
-    _executor.submit(run_audit_job, job_id, _job_dir(job_id), job, log_q, _save_job)
-    return {"ok": True}
+    status = _job_status(job)
+    if status in (JobStatus.queued, JobStatus.running):
+        raise HTTPException(status_code=409, detail=f"Audit already {status.value}")
+    # Claim the job synchronously as queued: the worker sets `running` when it actually
+    # starts, so repeat calls in between get 409 instead of queuing a second audit.
+    previous = job.get("status", JobStatus.pending), job.pop("error", None)
+    job["status"] = JobStatus.queued
+    log_q = _job_logs[job_id]
+    # Every line of this audit comes after log_seq: the UI streams from there (?since=).
+    log_seq = log_q.seq
+    try:
+        position = _submit("audit", job_id,
+                           lambda: run_audit_job(job_id, _job_dir(job_id), job, log_q, _save_job))
+    except HTTPException:
+        # Not queued (429): the job is as it was, including the reason an earlier run failed.
+        job["status"], error = previous
+        if error is not None:
+            job["error"] = error
+        raise
+    await _save_job_async(job_id)
+    return {"ok": True, "status": JobStatus.queued.value, "queue_position": position, "log_seq": log_seq}
+
+
+@app.post("/jobs/{job_id}/cancel")
+async def cancel_audit(job_id: str) -> dict:
+    """Cancel an audit that is still waiting for a worker (409 once it has started)."""
+    job = _get_job(job_id)
+    status = _job_status(job)
+    if status == JobStatus.running:
+        raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
+    if status != JobStatus.queued:
+        raise HTTPException(status_code=409, detail=f"Audit is not queued (status: {status.value}).")
+    if _cancel_waiting("audit", job_id) is False:
+        raise HTTPException(status_code=409, detail="Already running; running jobs cannot be cancelled.")
+    # The line before the status change: an open log stream reports the status and may then close.
+    _job_logs[job_id].put("[worker] Audit cancelled before it started")
+    job["status"] = JobStatus.pending
+    await _save_job_async(job_id)
+    return {"ok": True, "status": JobStatus.pending.value}
 
 
 # ---------------------------------------------------------------------------
@@ -1212,7 +1607,7 @@ def _train_test_gap(model: dict) -> float | None:
     return float(model["train_accuracy"]) - float(model["test_accuracy"])
 
 
-def _measured_blocks(model: dict) -> dict[str, dict]:
+def _measured_blocks(model: dict, job_dir: Path | None = None) -> dict[str, dict]:
     """The measured block per operating point for one stored model, through the library's own path.
 
     This is what the results view shows before a use case is declared, and it is computed by
@@ -1238,8 +1633,13 @@ def _measured_blocks(model: dict) -> dict[str, dict]:
                                                                    dp_epsilon=model.get("target_epsilon"))
             blocks[str(alpha)] = {"measured": measured.model_dump(), "skipped": skipped,
                                   "below_chance": below_chance}
+        except ValueError as e:
+            # Routine: no attack reaches this operating point (inverted, unresolvable, ...). The message
+            # is the whole story, so no traceback in the server log on every results request.
+            _logger.debug("Cannot measure at alpha=%s: %s", alpha, e)
+            blocks[str(alpha)] = {"error": f"Cannot measure at alpha={alpha}: {describe_exception(e, job_dir)}"}
         except Exception as e:  # noqa: BLE001 - surfaced per operating point rather than failing the request
-            blocks[str(alpha)] = {"error": str(e)}
+            blocks[str(alpha)] = {"error": client_error(e, f"Cannot measure at alpha={alpha}", job_dir)}
     return blocks
 
 
@@ -1254,7 +1654,9 @@ async def get_results(job_id: str) -> dict:
     for r in results:
         r["job_id"] = job_id
     # The measured blocks go on copies: they are derived, so they are never persisted with the job.
-    return {"job_id": job_id, "results": [{**r, "measured": _measured_blocks(r)} for r in results]}
+    # Computing them walks every attack's ROC data: in a worker thread, not on the event loop.
+    measured = await run_in_threadpool(lambda: [_measured_blocks(r, _job_dir(job_id)) for r in results])
+    return {"job_id": job_id, "results": [{**r, "measured": m} for r, m in zip(results, measured)]}
 
 
 @app.post("/jobs/{job_id}/risk", response_model=RiskResponse)
@@ -1276,97 +1678,112 @@ async def assess_job_risk(job_id: str, req: RiskRequest) -> RiskResponse:
 
     assessments: dict[str, dict] = {}
     unassessable: dict[str, str] = {}
-    for model in job.get("results", []):
-        name = model.get("model_name", "?")
-        if req.model_name is not None and name != req.model_name:
-            continue
-        results = [result_from_mapping(a) for a in model.get("attacks", [])]
-        if not results:
-            unassessable[name] = "no attack results"
-            continue
-        try:
-            assessment = assess_risk(
-                results,
-                profile,
-                num_train=model.get("num_train"),
-                train_test_gap=_train_test_gap(model),
-                dp_epsilon=model.get("target_epsilon"),
-                strict=False,
-            )
-            assessments[name] = assessment.model_dump()
-        except Exception as e:  # noqa: BLE001 - surfaced per model rather than failing the request
-            unassessable[name] = str(e)
+    models = list(job.get("results", []))
 
+    def assess_all() -> None:
+        # Pure computation over the stored results: runs in a worker thread, off the event loop.
+        for model in models:
+            name = model.get("model_name", "?")
+            if req.model_name is not None and name != req.model_name:
+                continue
+            results = [result_from_mapping(a) for a in model.get("attacks", [])]
+            if not results:
+                unassessable[name] = "no attack results"
+                continue
+            try:
+                assessment = assess_risk(
+                    results,
+                    profile,
+                    num_train=model.get("num_train"),
+                    train_test_gap=_train_test_gap(model),
+                    dp_epsilon=model.get("target_epsilon"),
+                    strict=False,
+                )
+                assessments[name] = assessment.model_dump()
+            except Exception as e:  # noqa: BLE001 - surfaced per model rather than failing the request
+                unassessable[name] = client_error(e, "Cannot assess risk", _job_dir(job_id))
+
+    await run_in_threadpool(assess_all)
     if not assessments and not unassessable:
         raise HTTPException(status_code=404, detail="No models found for this job")
     return RiskResponse(job_id=job_id, assessments=assessments, unassessable=unassessable)
 
 
-@app.get("/jobs/{job_id}/sample_data/{index}")
-async def get_sample_data(job_id: str, index: int):
-    """Return tabular feature values for a single sample as JSON."""
-    import torch
-    import numpy as np
-    job = _get_job(job_id)
-    data_path = job.get("data_path")
+def _sample_path(job_id: str) -> Path:
+    """The job's dataset file, or 404."""
+    data_path = _get_job(job_id).get("data_path")
     if not data_path or not Path(data_path).exists():
         raise HTTPException(status_code=404, detail="Dataset not found")
+    return Path(data_path)
+
+
+async def _read_sample_or_404(job_id: str, render: Any) -> Any:
+    """Run ``render`` (which reads one row with read_sample) in a worker thread; bad index -> 404."""
     try:
-        dataset = load_dataset(Path(data_path))
-        row = dataset.data[index]
-        if isinstance(row, torch.Tensor):
-            row = row.tolist()
-        else:
-            row = np.asarray(row, dtype=float).tolist()
-        label = dataset.targets[index]
+        return await run_in_threadpool(render)
+    except IndexError as e:
+        raise HTTPException(status_code=404, detail=f"No such sample: {e}") from e
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500,
+                            detail=client_error(e, "Cannot read sample", _job_dir(job_id))) from e
+
+
+@app.get("/jobs/{job_id}/sample_data/{index}")
+async def get_sample_data(job_id: str, index: int):
+    """Return tabular feature values for a single sample as JSON.
+
+    Reads only that row (memory-mapped), in a worker thread, never the whole dataset.
+    """
+    data_path = _sample_path(job_id)
+
+    def render() -> dict:
+        import numpy as np
+        import torch
+
+        row, label, feature_names = read_sample(data_path, index)
+        row = row.tolist() if isinstance(row, torch.Tensor) else np.asarray(row, dtype=float).tolist()
         if hasattr(label, "item"):
             label = label.item()
-        feature_names = getattr(dataset, "feature_names", None)
         if feature_names is not None and not isinstance(feature_names, list):
             feature_names = list(feature_names)
-        return {"index": index, "label": int(label), "features": row,
-                "feature_names": feature_names}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return {"index": index, "label": int(label), "features": row, "feature_names": feature_names}
+
+    return await _read_sample_or_404(job_id, render)
 
 
 @app.get("/jobs/{job_id}/sample_image/{index}")
 async def get_sample_image(job_id: str, index: int):
-    """Return a single sample image from the job's dataset as PNG."""
-    import io
-    import numpy as np
-    from PIL import Image
+    """Return a single sample image from the job's dataset as PNG.
+
+    Reads only that row (memory-mapped) and encodes it in a worker thread.
+    """
     from fastapi.responses import Response
 
-    job = _get_job(job_id)
-    data_path = job.get("data_path")
-    if not data_path or not Path(data_path).exists():
-        raise HTTPException(status_code=404, detail="Dataset not found")
+    data_path = _sample_path(job_id)
 
-    dataset = load_dataset(Path(data_path))
+    def render() -> bytes:
+        import io
 
-    try:
-        img = dataset.data[index]
+        import numpy as np
         import torch
-        if isinstance(img, torch.Tensor):
-            img = img.numpy()
-    except Exception:
-        try:
-            img = dataset.x[index]
-        except Exception:
-            raise HTTPException(status_code=404, detail=f"Cannot read sample at index {index}")
+        from PIL import Image
 
-    if img.dtype != np.uint8:
-        img = (np.array(img, dtype=np.float32) * 255).clip(0, 255).astype(np.uint8)
-    # C×H×W → H×W×C
-    if img.ndim == 3 and img.shape[0] in (1, 3, 4) and img.shape[1] > 4:
-        img = img.transpose(1, 2, 0)
-    if img.ndim == 3 and img.shape[2] == 1:
-        img = img[:, :, 0]
+        img, _, _ = read_sample(data_path, index)
+        img = img.numpy() if isinstance(img, torch.Tensor) else np.asarray(img)
+        if img.dtype != np.uint8:
+            img = (np.array(img, dtype=np.float32) * 255).clip(0, 255).astype(np.uint8)
+        # C×H×W → H×W×C
+        if img.ndim == 3 and img.shape[0] in (1, 3, 4) and img.shape[1] > 4:
+            img = img.transpose(1, 2, 0)
+        if img.ndim == 3 and img.shape[2] == 1:
+            img = img[:, :, 0]
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, format="PNG")
+        return buf.getvalue()
 
-    buf = io.BytesIO()
-    Image.fromarray(img).save(buf, format="PNG")
-    return Response(content=buf.getvalue(), media_type="image/png")
+    return Response(content=await _read_sample_or_404(job_id, render), media_type="image/png")
 
 
 # ---------------------------------------------------------------------------
@@ -1387,21 +1804,63 @@ async def log_stream(websocket: WebSocket, job_id: str) -> None:
         await websocket.close(code=4004)
         return
     await websocket.accept()
-    log_q = _log_queues[job_id]
-    loop = asyncio.get_event_loop()
+    log = _job_logs[job_id]
+    # Every client keeps its own cursor into the job's log, so several tabs all get every line.
+    # ?since=<log_seq> (returned by /train and /start) skips older history, e.g. control lines of
+    # an earlier run; without it the whole buffered history is replayed first.
+    try:
+        cursor = max(0, int(websocket.query_params.get("since", "0")))
+    except ValueError:
+        cursor = 0
+    # ?kind=train: a training socket. Training never changes the job (audit) status, so such a
+    # socket follows the log only and stays open until the client closes it (after its batch's
+    # last __TRAIN_DONE__), even on a job whose audit is done or failed.
+    follow_status = websocket.query_params.get("kind") != "train"
+    disconnected = asyncio.ensure_future(_wait_for_disconnect(websocket))
+    last_status: JobStatus | None = None
+
+    async def send_new_lines() -> None:
+        nonlocal cursor
+        lines, cursor, dropped = log.read(cursor)
+        if dropped:
+            await websocket.send_text(f"… {dropped} earlier lines dropped")
+        for line in lines:
+            await websocket.send_text(line)
+
     try:
         while True:
-            try:
-                msg = await loop.run_in_executor(None, lambda: log_q.get(timeout=0.2))
-                await websocket.send_text(msg)
-            except queue.Empty:
-                status = _jobs[job_id]["status"]
-                if status in (JobStatus.done, JobStatus.failed):
-                    await websocket.send_text(f"__STATUS__{status}")
-                    break
-                await asyncio.sleep(0.1)
-    except WebSocketDisconnect:
-        pass
+            await send_new_lines()
+            job = _jobs.get(job_id)
+            if job is None:  # deleted while streaming
+                await websocket.close(code=4004)
+                return
+            status = _job_status(job) if follow_status else None
+            if status in (JobStatus.done, JobStatus.failed):
+                await send_new_lines()  # lines written between the read and the status change
+                await websocket.send_text(f"__STATUS__{status.value}")
+                break
+            # queued -> running, or back to pending when a queued audit is cancelled
+            if status is not None and status != last_status:
+                await websocket.send_text(f"__STATUS__{status.value}")
+                last_status = status
+            # Wake on the next line; the timeout re-checks the status. Never busy-polls the loop.
+            waiter = asyncio.ensure_future(log.wait_async(cursor, timeout=1.0))
+            done, _ = await asyncio.wait({waiter, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                waiter.cancel()
+                return
+    except (WebSocketDisconnect, RuntimeError):
+        pass  # the client went away while we were sending
+    finally:
+        disconnected.cancel()
+
+
+async def _wait_for_disconnect(websocket: WebSocket) -> None:
+    """Return when the client disconnects (the log stream never expects client messages)."""
+    while True:
+        message = await websocket.receive()
+        if message["type"] == "websocket.disconnect":
+            return
 
 
 # ---------------------------------------------------------------------------

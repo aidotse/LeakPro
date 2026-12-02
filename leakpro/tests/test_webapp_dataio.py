@@ -371,7 +371,7 @@ class TestUploadEndpoint:
     def test_npz_upload_trains(self: Self) -> None:
         """Regression for #473: /train must read the converted upload and write JSON metadata."""
         import io
-        import queue
+        import time
 
         from leakpro.webapp.backend import main as backend_main
 
@@ -396,16 +396,16 @@ class TestUploadEndpoint:
                                 "f_train": 0.5, "f_test": 0.5, "dpsgd": False})
         assert res.status_code == 200, res.text
 
-        log_q = backend_main._log_queues[job_id]
-        lines = []
-        while True:
-            try:
-                line = log_q.get(timeout=120)
-            except queue.Empty:
+        job_log = backend_main._job_logs[job_id]
+        lines, cursor = [], res.json()["log_seq"]
+        deadline = time.monotonic() + 120
+        while not (lines and lines[-1].startswith("__TRAIN_DONE__")):
+            if time.monotonic() > deadline:
                 pytest.fail("training did not finish; log so far:\n" + "\n".join(lines))
-            lines.append(line)
-            if line == "__TRAIN_DONE__":
-                break
+            job_log.wait(cursor, timeout=1)
+            new, cursor, _ = job_log.read(cursor)
+            lines += new
+        assert lines[-1] == "__TRAIN_DONE__m1|ready", "\n".join(lines)
         failed = [ln for ln in lines if ln.startswith("[train] FAILED")]
         assert not failed, "\n".join(lines)
 
@@ -464,7 +464,7 @@ class TestUploadEndpoint:
         job_id = client.post("/jobs", headers=auth).json()["job_id"]
 
         def _boom(*_a: object, **_k: object) -> None:
-            raise RuntimeError("unforeseen converter failure")
+            raise RuntimeError("unforeseen converter failure in /srv/leakpro/internal/convert.py")
 
         original = backend_main.convert_upload
         backend_main.convert_upload = _boom
@@ -475,7 +475,10 @@ class TestUploadEndpoint:
         finally:
             backend_main.convert_upload = original
         assert res.status_code == 400, res.text
-        assert "unforeseen" not in res.text  # safe_detail hides internals
+        # client_error keeps the message for the operator but never a server path.
+        detail = res.json()["detail"]
+        assert "RuntimeError: unforeseen converter failure in <server path>" in detail
+        assert "/srv/leakpro" not in detail and "error id" in detail
 
     def test_hostile_npz_upload_rejected(self: Self) -> None:
         """A pickled-object .npz is rejected with 400 at upload time."""

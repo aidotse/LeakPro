@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import sys
 import threading
 import uuid
@@ -16,20 +15,10 @@ from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE
 from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json
 
+from . import joblog
+from .errors import client_error, new_error_id, user_code_traceback
+
 logger = logging.getLogger("leakpro.webapp.worker")
-
-
-# ---------------------------------------------------------------------------
-# Log capture
-# ---------------------------------------------------------------------------
-
-class _QueueHandler(logging.Handler):
-    def __init__(self, q: queue.Queue) -> None:
-        super().__init__()
-        self._q = q
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self._q.put(self.format(record))
 
 
 # ---------------------------------------------------------------------------
@@ -152,17 +141,22 @@ def run_audit_job(
     job_id: str,
     job_dir: Path,
     job_state: dict[str, Any],
-    log_q: queue.Queue,
+    log_q: Any,
     save_job: Any = None,
 ) -> None:
-    """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place."""
-    leakpro_logger = logging.getLogger("leakpro")
-    handler = _QueueHandler(log_q)
-    handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s"))
-    leakpro_logger.addHandler(handler)
+    """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place.
+
+    ``log_q`` is the job's log (a :class:`joblog.JobLog`, or anything with ``put``).
+    """
+    # print() output and leakpro log records of this thread go to this job's log; other jobs'
+    # records do not (see joblog.py).
+    joblog.set_sink(log_q.put)
 
     try:
+        # Queued until now; persisted so a restart turns it into "failed", not "queued".
         job_state["status"] = "running"
+        if save_job:
+            save_job(job_id)
         log_q.put(f"[worker] Starting audit for job {job_id}")
 
         models: list[dict] = job_state.get("models", [])
@@ -357,21 +351,30 @@ def run_audit_job(
             finally:
                 temp_yaml.unlink(missing_ok=True)
 
+        # The final lines go out before the final status: the log stream sends __STATUS__ and closes
+        # once it sees done/failed, after one last read of the log.
+        log_q.put("[worker] All audits complete.")
         job_state["results"] = all_results
         job_state["status"] = "done"
         if save_job:
             save_job(job_id)
-        log_q.put("[worker] All audits complete.")
 
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        job_state["status"] = "failed"
-        job_state["error"] = str(e)
+    # BaseException: a sys.exit() in uploaded code (handler.py, arch.py) must fail the job too, or it
+    # stays "running" and can never be deleted, cancelled or started again until a restart.
+    except BaseException as e:  # noqa: BLE001
+        # /status gets the one-line client-safe form; the log stream gets only the frames in the
+        # operator's own code. Both log the full traceback server-side with their error id.
+        eid = new_error_id()
+        job_state["error"] = client_error(e, "Audit failed", job_dir, error_id=eid)
+        for line in user_code_traceback(e, job_dir, "[worker] FAILED", error_id=eid, log=False).splitlines():
+            log_q.put(line)
+        job_state["status"] = "failed"  # after the traceback lines, as above
         if save_job:
             save_job(job_id)
-        log_q.put(f"[worker] FAILED: {e}\n{traceback.format_exc()}")
+        if not isinstance(e, (Exception, SystemExit)):
+            raise
     finally:
-        leakpro_logger.removeHandler(handler)
+        joblog.set_sink(None)
 
 
 def _serialise_result(r: Any) -> dict:

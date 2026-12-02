@@ -9,6 +9,13 @@ The security boundary is therefore **who may reach those operations**, not the
 operations themselves. Everything in this module exists to keep them reachable
 only by an authenticated local operator, never by a remote or cross-site caller.
 
+Trust model: **one token = one operator = every job.** There are no users and no
+per-job permissions. Whoever holds the token can list, read, modify, run and
+delete every job, including its uploaded code. Do not share the token; run one
+backend per person who needs separation. Isolating jobs (and their uploaded
+code) from each other needs one sandboxed process per job, which is not built
+yet (F-20).
+
 Configuration (all optional, read from the environment at import time):
 
 ``LEAKPRO_WEBAPP_TOKEN``
@@ -19,10 +26,43 @@ Configuration (all optional, read from the environment at import time):
     127.0.0.1 on ports 5173 (Vite dev server) and 8000 (backend-served SPA).
 ``LEAKPRO_WEBAPP_DATA_ROOTS``
     Comma-separated directories the server-side ``*-path`` endpoints may read
-    from. Default: the LeakPro repo root (so the bundled ``examples/``
-    datasets keep working).
+    from. Default: ``<repo>/examples`` (the bundled example datasets and
+    models). The job store, the upload spool and the cache directory are
+    refused even if a data root contains them.
+``LEAKPRO_WEBAPP_JOBS_DIR``
+    Where jobs are stored. Default ``<repo>/webapp_jobs``.
+``LEAKPRO_WEBAPP_CACHE_DIR``
+    Directory reserved for runtime downloads and caches, which the path
+    endpoints always refuse. Default ``<repo>/webapp_cache``. Nothing is
+    written there yet: the built-in CIFAR-10 fallback still downloads into
+    ``examples/mia/cifar/data``.
+``LEAKPRO_WEBAPP_LOG_LINES``
+    Lines of each job's log kept in memory for the live log stream (integer
+    >= 1). Default 5000. A client that falls further behind is told how many
+    lines it missed.
 ``LEAKPRO_WEBAPP_MAX_UPLOAD_MB``
-    Per-file upload cap in megabytes. Default 2048.
+    Per-file upload cap in megabytes. Default 2048. Enforced while the request
+    body is received (``UploadLimitMiddleware``), before anything is spooled
+    to disk, and again while the file is copied into the job directory.
+``LEAKPRO_WEBAPP_MIN_FREE_GB``
+    Free disk space (GB) that uploads and server-side copies must leave on the
+    jobs volume; otherwise they get 507. Default 5. Multipart uploads are
+    spooled in ``<jobs dir>/.tmp`` (unless ``TMPDIR`` is set), so the reserve
+    covers them too. A ``TMPDIR`` on another volume only needs room for the
+    upload being received.
+``LEAKPRO_WEBAPP_JOB_TTL_DAYS``
+    Delete jobs that have not changed for this many days (checked at startup
+    and hourly; queued or running jobs are kept). Default 0: never.
+``LEAKPRO_WEBAPP_AUDIT_WORKERS``
+    Audits that may run at the same time (integer >= 1). Default 1. Training
+    always runs one model at a time, in its own worker, so it never blocks
+    audits. **Values above 1 are unsafe** until each job runs in its own
+    process (F-20): concurrent audits share ``sys.path``/``sys.modules`` and
+    GPU memory.
+``LEAKPRO_WEBAPP_MAX_QUEUED``
+    Trainings, and separately audits, that may wait for a worker (integer
+    >= 1). Default 8. Further ``/train`` or ``/start`` calls get 429. A
+    waiting job can be cancelled; a running one cannot (F-20).
 """
 
 from __future__ import annotations
@@ -30,8 +70,10 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
+import tempfile
 from pathlib import Path
-from typing import BinaryIO, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 from fastapi import HTTPException
 
@@ -61,9 +103,67 @@ ALLOWED_ORIGINS = _csv_env(
 )
 
 DATA_ROOTS = [Path(p).expanduser().resolve()
-              for p in _csv_env("LEAKPRO_WEBAPP_DATA_ROOTS", (str(_REPO_ROOT),))]
+              for p in _csv_env("LEAKPRO_WEBAPP_DATA_ROOTS", (str(_REPO_ROOT / "examples"),))]
+
+#: Where jobs (uploads, models, results, state.json) are stored. Overridable so
+#: containers can point at a mounted volume (docker-compose mounts /data/jobs).
+JOBS_ROOT = Path(os.environ.get("LEAKPRO_WEBAPP_JOBS_DIR") or _REPO_ROOT / "webapp_jobs")
+#: Temporary files of uploads in progress, on the jobs volume.
+SPOOL_DIR = JOBS_ROOT / ".tmp"
+#: Reserved for runtime downloads and caches (the path endpoints refuse it); nothing writes there yet.
+CACHE_DIR = Path(os.environ.get("LEAKPRO_WEBAPP_CACHE_DIR") or _REPO_ROOT / "webapp_cache")
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("LEAKPRO_WEBAPP_MAX_UPLOAD_MB", "2048")) * 1024 * 1024)
+
+
+def _int_env(name: str, default: int, minimum: int) -> int:
+    """Read an integer setting, failing at startup (not at first use) if it is malformed."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}") from None
+    if value < minimum:
+        raise RuntimeError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+#: Audits that may run at the same time. Values above 1 are unsafe until every
+#: job runs in its own process (F-20): concurrent audits share sys.path,
+#: sys.modules and GPU memory.
+AUDIT_WORKERS = _int_env("LEAKPRO_WEBAPP_AUDIT_WORKERS", 1, minimum=1)
+
+#: Trainings / audits that may wait for a worker; more submissions get 429.
+MAX_QUEUED = _int_env("LEAKPRO_WEBAPP_MAX_QUEUED", 8, minimum=1)
+
+#: Lines of each job's log kept in memory for the live log stream.
+LOG_LINES = _int_env("LEAKPRO_WEBAPP_LOG_LINES", 5000, minimum=1)
+
+
+def _float_env(name: str, default: float, minimum: float) -> float:
+    """Read a number setting, failing at startup if it is malformed."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}") from None
+    if not value >= minimum:  # also rejects NaN
+        raise RuntimeError(f"{name} must be >= {minimum}, got {raw}")
+    return value
+
+
+#: Free disk space that uploads and server-side copies must leave on the jobs volume.
+MIN_FREE_BYTES = int(_float_env("LEAKPRO_WEBAPP_MIN_FREE_GB", 5, minimum=0) * 1024 ** 3)
+
+#: Delete jobs not updated for this many days (0 = never, the default).
+JOB_TTL_DAYS = _float_env("LEAKPRO_WEBAPP_JOB_TTL_DAYS", 0, minimum=0)
+
+#: Slack on top of MAX_UPLOAD_BYTES for the multipart framing around the file.
+MULTIPART_OVERHEAD = 1024 * 1024
 
 #: The only paths served without authentication: the static SPA shell and its
 #: build assets. Everything else requires the bearer token, so a route added
@@ -155,12 +255,31 @@ def safe_suffix(filename: str | None) -> str:
     return suffix if _SAFE_SUFFIX.fullmatch(suffix) else ""
 
 
+def denied_roots() -> list[Path]:
+    """Directories the ``*-path`` endpoints may never read, whatever DATA_ROOTS says.
+
+    The job store holds every job's uploads, models and results: letting one job's
+    ``data-path`` point into it would read another job's data. The upload spool and the
+    cache are server-internal too.
+    """
+    return [p.expanduser().resolve() for p in (JOBS_ROOT, SPOOL_DIR, CACHE_DIR)]
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
 def confine(candidate: str | Path, roots: Iterable[Path] | None = None) -> Path:
-    """Resolve ``candidate`` and require it to sit inside one of ``roots``.
+    """Resolve ``candidate`` and require it to sit inside one of ``roots``, and outside :func:`denied_roots`.
 
     Resolution happens before the check so symlinks and ``..`` cannot escape.
     """
     resolved = Path(candidate).expanduser().resolve()
+    if any(_is_within(resolved, denied) for denied in denied_roots()):
+        raise HTTPException(
+            status_code=400,
+            detail="Path is inside the server's job store or cache, which the path endpoints cannot read.",
+        )
     for root in (roots if roots is not None else DATA_ROOTS):
         try:
             resolved.relative_to(root)
@@ -173,50 +292,164 @@ def confine(candidate: str | Path, roots: Iterable[Path] | None = None) -> Path:
     )
 
 
-def save_upload(src: BinaryIO, dest: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> int:
-    """Stream an upload to ``dest``, aborting past ``max_bytes``.
+def save_upload(src: BinaryIO, dest: Path, max_bytes: int | None = None) -> int:
+    """Stream an upload to ``dest``, aborting past ``max_bytes`` (default: the upload cap).
 
-    Replaces bare ``shutil.copyfileobj``, which lets an unauthenticated caller
-    fill the server's disk.
+    Written to a temporary file next to ``dest`` and moved into place only when complete, so a
+    failed or oversized upload leaves the previous ``dest`` untouched (F-25). This is the second
+    line of defence: :class:`UploadLimitMiddleware` already stops an oversized request body while
+    it is being received.
     """
+    limit = MAX_UPLOAD_BYTES if max_bytes is None else max_bytes
+    tmp = dest.with_name(f".{dest.name}.{secrets.token_hex(4)}.part")
     written = 0
     try:
-        with open(dest, "wb") as out:
+        with open(tmp, "xb") as out:
             while True:
                 chunk = src.read(1024 * 1024)
                 if not chunk:
                     break
                 written += len(chunk)
-                if written > max_bytes:
+                if written > limit:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"Upload exceeds the {max_bytes // (1024 * 1024)} MB limit.",
+                        detail=f"Upload exceeds the {limit // (1024 * 1024)} MB limit.",
                     )
                 out.write(chunk)
-    except HTTPException:
-        dest.unlink(missing_ok=True)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
         raise
     return written
 
 
-def safe_copy(src: Path, dest: Path, max_bytes: int = MAX_UPLOAD_BYTES) -> int:
-    """Size-capped copy of a server-side file into a job directory."""
+def safe_copy(src: Path, dest: Path, max_bytes: int | None = None) -> int:
+    """Size-capped copy of a server-side file into a job directory (atomic, like :func:`save_upload`)."""
     with open(src, "rb") as handle:
         return save_upload(handle, dest, max_bytes)
 
 
 # ---------------------------------------------------------------------------
-# Error hygiene
+# Disk use
 # ---------------------------------------------------------------------------
 
-def safe_detail(exc: BaseException, context: str) -> str:
-    """A client-safe error string.
+def _volume(path: Path) -> tuple[int, Any] | None:
+    """``(device id, disk usage)`` of the volume holding ``path``, or None if it cannot be read."""
+    try:
+        return os.stat(path).st_dev, shutil.disk_usage(path)
+    except OSError:
+        return None  # not created yet: its parent volume is checked through JOBS_ROOT
 
-    Full tracebacks leak absolute server paths, the install layout and library
-    versions — exactly what an attacker needs to aim a path traversal — so they
-    are logged server-side and never returned.
+
+def check_free_space(expected_bytes: int, paths: Iterable[Path] = (), spool_bytes: int | None = None) -> None:
+    """Raise 507 unless writing ``expected_bytes`` leaves LEAKPRO_WEBAPP_MIN_FREE_GB free.
+
+    The reserve is checked on the jobs volume and on the volumes of ``paths`` (where the bytes will be
+    written). ``spool_bytes`` is for multipart uploads only, which Starlette first spools in the temp
+    directory: when that is on another volume (``TMPDIR`` set), it must have room for the upload
+    itself. It is not held to the reserve, which is about the jobs volume.
     """
-    return f"{context}: {type(exc).__name__}"
+    expected = max(0, expected_bytes)
+    checked = set()
+    for path in (JOBS_ROOT, *paths):
+        volume = _volume(path)
+        if volume is None or volume[0] in checked:
+            continue
+        checked.add(volume[0])
+        if volume[1].free - expected < MIN_FREE_BYTES:
+            raise HTTPException(
+                status_code=507,
+                detail=(f"Not enough free disk space on the server: this needs about "
+                        f"{expected / 1024 ** 2:.0f} MB, and "
+                        f"{MIN_FREE_BYTES / 1024 ** 3:g} GB must stay free (LEAKPRO_WEBAPP_MIN_FREE_GB)."),
+            )
+    if spool_bytes is None:
+        return
+    spool = _volume(Path(tempfile.gettempdir()))
+    if spool is not None and spool[0] not in checked and spool[1].free < max(0, spool_bytes):
+        raise HTTPException(
+            status_code=507,
+            detail=(f"Not enough free disk space in the server's temporary directory (TMPDIR) to receive "
+                    f"this upload of about {spool_bytes / 1024 ** 2:.0f} MB."),
+        )
+
+
+_UPLOAD_PATH = re.compile(r"^/jobs/[^/]+/upload/")
+
+
+class UploadLimitMiddleware:
+    """Enforce the upload cap while the request body is being received, not after it is on disk.
+
+    Starlette's multipart parser spools every file part to a temporary file before the endpoint
+    runs, with no size limit, so a check in the endpoint comes too late. For ``POST
+    /jobs/{id}/upload/...``:
+
+    - a ``Content-Length`` above the cap (plus multipart framing) gets 413 without reading the body,
+      and one that would eat into the free-space reserve gets 507;
+    - otherwise the body is counted as it arrives (this covers chunked uploads without
+      ``Content-Length``) and reading stops with 413 as soon as the count passes the cap.
+
+    Added inside the authentication middleware, so unauthenticated requests get 401 first.
+    """
+
+    def __init__(self, app: Callable) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:  # noqa: D102
+        if scope["type"] != "http" or scope["method"] != "POST" or not _UPLOAD_PATH.match(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+        limit = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD
+        length_header = dict(scope.get("headers") or []).get(b"content-length")
+        try:
+            length = int(length_header) if length_header is not None else None
+        except ValueError:
+            length = None
+        try:
+            if length is not None and length > limit:
+                raise _too_large()
+            # The body is spooled in the temp directory first, then copied into the job directory.
+            check_free_space(length or 0, spool_bytes=length or 0)
+        except HTTPException as e:
+            from starlette.responses import JSONResponse  # noqa: PLC0415
+
+            await JSONResponse({"detail": e.detail}, status_code=e.status_code)(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive() -> dict:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    # Raised inside the body parser, before the endpoint runs; FastAPI turns it into
+                    # the 413 response. Nothing more of the body is read.
+                    raise _too_large()
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+def _too_large() -> HTTPException:
+    return HTTPException(status_code=413,
+                         detail=f"Upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+
+
+# ---------------------------------------------------------------------------
+# Error hygiene
+# ---------------------------------------------------------------------------
+# Every client-visible error goes through these helpers (defined in errors.py,
+# which has no import-time side effects so the /check subprocess can use it):
+#
+# - client_error(exc, context, job_dir): "<context>: <Type>: <message> (error id <id>)",
+#   with paths in the job directory made relative and every other absolute path
+#   replaced by "<server path>". The full traceback is logged server-side with the id.
+# - user_code_traceback(exc, job_dir, context): only the traceback frames inside the
+#   job directory (the operator's own arch.py / handler.py), for debugging uploads.
+# - redact_paths(text, job_dir): the path cleaning alone, for messages we wrote.
+from .errors import client_error, redact_paths, user_code_traceback  # noqa: E402, F401
 
 
 def startup_banner(host: str | None = None) -> str:
@@ -227,6 +460,7 @@ def startup_banner(host: str | None = None) -> str:
         f"  origins   : {', '.join(ALLOWED_ORIGINS)}",
         f"  data roots: {', '.join(str(p) for p in DATA_ROOTS)}",
         f"  max upload: {MAX_UPLOAD_BYTES // (1024 * 1024)} MB",
+        f"  workers   : 1 training, {AUDIT_WORKERS} audit; up to {MAX_QUEUED} waiting each",
     ]
     if host:
         lines.append(f"  bind host : {host}")
@@ -238,6 +472,10 @@ def startup_banner(host: str | None = None) -> str:
             "  Paste it into the web UI when prompted, or set the variable to pin it.",
         ]
     lines += [
+        "",
+        "  One token = one operator = every job: anyone holding the token can read,",
+        "  modify, run and delete all jobs, including their uploaded code. There is",
+        "  no per-user separation; do not share the token.",
         "",
         "  This backend executes user-supplied Python (arch.py, handler.py) by",
         "  design. Datasets (.npz/.npy/CSV/JSON/Parquet), weights (weights_only)",
