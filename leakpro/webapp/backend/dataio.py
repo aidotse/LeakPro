@@ -18,6 +18,8 @@ the compatibility check, the audit worker, LeakPro core's ``_load_population``) 
 
 from __future__ import annotations
 
+import os
+import secrets
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
@@ -236,12 +238,22 @@ def convert_upload(src: Path, out_dir: Path) -> Optional[tuple[Path, DataMeta]]:
 
     dataset = ArrayDataset(data=data, targets=targets, feature_names=feature_names)
     dest = out_dir / CONVERTED_NAME
+    # Written under temporary names and renamed into place, so a reader (the sample endpoints, a
+    # training starting) sees the old file or the new one, never one being rewritten.
+    token = secrets.token_hex(4)
+    tmp_population = out_dir / f".{dest.stem}.{token}.tmp.npz"
+    tmp_meta = out_dir / f".{dest.stem}.{token}.tmp.meta.json"
     try:
-        save_population(dest, data, targets, **params)
-        save_json({"feature_names": feature_names}, _meta_path(dest))
+        save_population(tmp_population, data, targets, **params)
+        save_json({"feature_names": feature_names}, tmp_meta)
+        os.replace(tmp_population, dest)
+        os.replace(tmp_meta, _meta_path(dest))
     except (TypeError, ValueError, LegacyPickleFormatError) as e:
         raise HTTPException(status_code=400,
                             detail=client_error(e, "Could not store the dataset", out_dir)) from e
+    finally:
+        tmp_population.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
 
     item_shape = list(data.shape[1:]) if data.ndim > 1 else [1]
     meta = DataMeta(

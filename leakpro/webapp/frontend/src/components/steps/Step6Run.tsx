@@ -90,6 +90,8 @@ export default function Step6Run({ jobId, models, onDone, onRestart }: Props) {
         stopTimer();
         ws.close();
         if (s === "done") setTimeout(onDone, 1500);
+        // The reason, also when the log shows no traceback (e.g. the log buffer dropped it).
+        else api.getStatus(jobId).then((st) => { if (st.error) setError(st.error); }).catch(() => { /* log only */ });
       } else if (!msg.startsWith("__")) {
         // Other control lines (training progress, metrics) are not audit output.
         setLogs((prev) => [...prev, msg]);
@@ -151,9 +153,9 @@ export default function Step6Run({ jobId, models, onDone, onRestart }: Props) {
       )}
 
       {error && (
-        <div className="flex items-center gap-2 text-sm text-red-500">
+        <div className="flex items-start gap-2 text-sm text-red-500">
           <span className="material-symbols-outlined text-base">error</span>
-          {error}
+          <span className="break-words min-w-0">{error}</span>
         </div>
       )}
 

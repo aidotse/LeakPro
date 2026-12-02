@@ -351,22 +351,28 @@ def run_audit_job(
             finally:
                 temp_yaml.unlink(missing_ok=True)
 
+        # The final lines go out before the final status: the log stream sends __STATUS__ and closes
+        # once it sees done/failed, after one last read of the log.
+        log_q.put("[worker] All audits complete.")
         job_state["results"] = all_results
         job_state["status"] = "done"
         if save_job:
             save_job(job_id)
-        log_q.put("[worker] All audits complete.")
 
-    except Exception as e:  # noqa: BLE001
+    # BaseException: a sys.exit() in uploaded code (handler.py, arch.py) must fail the job too, or it
+    # stays "running" and can never be deleted, cancelled or started again until a restart.
+    except BaseException as e:  # noqa: BLE001
         # /status gets the one-line client-safe form; the log stream gets only the frames in the
         # operator's own code. Both log the full traceback server-side with their error id.
         eid = new_error_id()
-        job_state["status"] = "failed"
         job_state["error"] = client_error(e, "Audit failed", job_dir, error_id=eid)
-        if save_job:
-            save_job(job_id)
         for line in user_code_traceback(e, job_dir, "[worker] FAILED", error_id=eid, log=False).splitlines():
             log_q.put(line)
+        job_state["status"] = "failed"  # after the traceback lines, as above
+        if save_job:
+            save_job(job_id)
+        if not isinstance(e, (Exception, SystemExit)):
+            raise
     finally:
         joblog.set_sink(None)
 

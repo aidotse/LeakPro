@@ -321,7 +321,7 @@ class TestUserCodeErrors(_WithClient):
         eid = _ERROR_ID.search(error).group(1)
         logged = [r.getMessage() for r in caplog.records if eid in r.getMessage()]
         assert logged and "Traceback (most recent call last)" in logged[0]
-        assert "_leakpro_check_runner.py" in logged[0]
+        assert "_leakpro_check_runner_" in logged[0]
 
     def test_training_failure_log(self: Self) -> None:
         """Training: the log stream shows the arch.py frame only; train.log keeps the full traceback."""

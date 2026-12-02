@@ -131,3 +131,42 @@ class TestSampleEndpoints(_WithClient):
         res = self.client.get(f"/jobs/{job_id}/{endpoint}/{index}", headers=self.auth)
         assert res.status_code == 404, res.text
         assert "out of range" in res.json()["detail"]
+
+
+def test_overlapping_checks_use_their_own_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two /check runs on one job at once: each has its own runner file, which outlives its subprocess."""
+    import json
+    import threading
+
+    from leakpro.webapp.backend import checker
+
+    # Each check's arch.py records its runner (sys.argv[0]), whether that file still exists while the
+    # check runs, and when it ran, so the test can see that the two checks overlapped.
+    arch = tmp_path / "arch.py"
+    arch.write_text(
+        "import json, os, sys, time\n"
+        "import torch.nn as nn\n"
+        "t0 = time.time()\n"
+        "time.sleep(1.5)\n"
+        "with open(os.path.join(os.path.dirname(__file__), f'seen_{os.getpid()}.json'), 'w') as f:\n"
+        "    json.dump({'runner': sys.argv[0], 'exists': os.path.exists(sys.argv[0]),\n"
+        "               't0': t0, 't1': time.time()}, f)\n"
+        "class Net(nn.Module):\n"
+        "    def __init__(self):\n"
+        "        super().__init__()\n"
+        "        self.fc = nn.Linear(3, 2)\n"
+        "    def forward(self, x):\n"
+        "        return self.fc(x)\n")
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(checker.run_check(arch, None, [3])))
+               for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert [r.ok for r in results] == [True, True], [r.error for r in results]
+    seen = [json.loads(p.read_text()) for p in tmp_path.glob("seen_*.json")]
+    assert len(seen) == 2
+    assert max(s["t0"] for s in seen) < min(s["t1"] for s in seen), "the two checks did not overlap"
+    assert len({s["runner"] for s in seen}) == 2 and all(s["exists"] for s in seen)
+    assert not list(tmp_path.glob("_leakpro_check_runner*"))  # each removed its own

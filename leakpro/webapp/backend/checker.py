@@ -17,6 +17,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import uuid
 from pathlib import Path
 from typing import BinaryIO
 
@@ -287,7 +288,9 @@ def run_check(
     the webapp's settings or other credentials.
     """
     job_dir = Path(arch_path).parent
-    runner = job_dir / "_leakpro_check_runner.py"
+    # One runner file per call: checks run in worker threads, so two on one job can overlap, and
+    # each deletes its own runner when it is done.
+    runner = job_dir / f"_leakpro_check_runner_{uuid.uuid4().hex}.py"
     runner.write_text(_RUNNER_SCRIPT)
     cmd = [
         sys.executable,

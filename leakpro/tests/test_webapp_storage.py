@@ -155,6 +155,34 @@ class TestFreeSpaceReserve(_WithClient):
         res = self.client.post(f"/jobs/{job_id}/arch-path", headers=self.auth, json={"path": str(source)})
         assert res.status_code == 200
 
+    def test_separate_tmpdir_needs_room_only_for_the_upload(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """TMPDIR on another volume: not held to the reserve, and never checked for copies."""
+        spool = Path(tempfile.gettempdir())
+        roomy = _Usage(10 ** 13, 0, self.security.MIN_FREE_BYTES + 10 ** 9)
+
+        def volumes(spool_free: int):  # noqa: ANN202
+            # The jobs volume (device 1) has room; the temp directory (device 2) has spool_free bytes.
+            return lambda path: (2, _Usage(10 ** 13, 0, spool_free)) if Path(path) == spool else (1, roomy)
+
+        source = self.tmp / "data" / "arch.py"
+        source.parent.mkdir()
+        source.write_bytes(b"x" * 1000)
+        monkeypatch.setattr(self.security, "DATA_ROOTS", [source.parent.resolve()])
+        job_id = self.new_job()
+
+        # Far below the 5 GB reserve, but room for the upload: uploads and copies both work.
+        monkeypatch.setattr(self.security, "_volume", volumes(10 ** 6))
+        assert self.upload_arch(job_id, b"x" * 1000).status_code == 200
+        assert self.client.post(f"/jobs/{job_id}/arch-path", headers=self.auth,
+                                json={"path": str(source)}).status_code == 200
+
+        # No room for the upload itself: 507 for the upload, the copy does not use the temp directory.
+        monkeypatch.setattr(self.security, "_volume", volumes(500))
+        res = self.upload_arch(job_id, b"x" * 1000)
+        assert res.status_code == 507 and "TMPDIR" in res.json()["detail"]
+        assert self.client.post(f"/jobs/{job_id}/arch-path", headers=self.auth,
+                                json={"path": str(source)}).status_code == 200
+
     def test_uploads_spool_on_the_jobs_volume(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
         """While the app runs (TMPDIR unset), multipart temp files go to <jobs>/.tmp."""
         from fastapi.testclient import TestClient
@@ -260,6 +288,80 @@ class TestSaveJob(_WithClient):
         state = json.loads((self.jobs_root / job_id / "state.json").read_text())
         assert len(state["models"]) == 20
         assert not list((self.jobs_root / job_id).glob(".state.*"))  # no temporary files left
+
+    def test_older_snapshot_never_replaces_newer(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A slow save does not hold the lock while it writes, and its older state never wins."""
+        import threading
+
+        job_id = self.new_job()
+        job = self.main._jobs[job_id]
+        real_mkstemp = tempfile.mkstemp
+        serialised, release = threading.Event(), threading.Event()
+
+        def mkstemp(*a: object, **k: object) -> tuple:
+            if threading.current_thread().name == "old-save":
+                serialised.set()  # the old state is serialised; hold its write back
+                release.wait(10)
+            return real_mkstemp(*a, **k)
+
+        monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
+        job["note"] = "old"
+        old = threading.Thread(target=self.main._save_job, args=(job_id,), name="old-save")
+        old.start()
+        assert serialised.wait(10)
+        job["note"] = "new"
+        new = threading.Thread(target=self.main._save_job, args=(job_id,))
+        new.start()
+        new.join(10)
+        assert not new.is_alive(), "a save waited for another save's serialisation"
+        release.set()
+        old.join(10)
+        assert json.loads((self.jobs_root / job_id / "state.json").read_text())["note"] == "new"
+        assert not list((self.jobs_root / job_id).glob(".state.*"))
+
+    def test_conversions_on_one_job_run_one_at_a_time(self: Self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Two datasets set at once: never converted together, and the job describes the file on disk."""
+        import threading
+        import time
+
+        import numpy as np
+
+        from leakpro.utils.safe_io import load_population
+
+        job_id = self.new_job()
+        real_convert = self.main.convert_upload
+        counter_lock = threading.Lock()
+        active, peak = [0], [0]
+
+        def convert(src: Path, out_dir: Path) -> object:
+            with counter_lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            try:
+                time.sleep(0.2)
+                return real_convert(src, out_dir)
+            finally:
+                with counter_lock:
+                    active[0] -= 1
+
+        monkeypatch.setattr(self.main, "convert_upload", convert)
+        sources = []
+        for n in (10, 20):
+            src = self.tmp / f"d{n}.npz"
+            np.savez(src, data=np.zeros((n, 4), np.float32), targets=np.arange(n) % 2)
+            sources.append(src)
+        threads = [threading.Thread(target=self.main._convert_dataset, args=(job_id, src, "test"))
+                   for src in sources]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        assert peak[0] == 1
+        job = self.main._jobs[job_id]
+        on_disk = len(load_population(job["data_path"]).data)
+        assert job["data_meta"]["n_samples"] == on_disk
+        assert json.loads((self.jobs_root / job_id / "state.json").read_text())["data_meta"]["n_samples"] == on_disk
+        assert not list((self.jobs_root / job_id).glob(".data_converted.*"))  # temporary files renamed
 
 
 class TestRemoveModel(_WithClient):

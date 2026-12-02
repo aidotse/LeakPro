@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import Plot from "react-plotly.js";
 import type Plotly from "plotly.js";
-import { api, CompatResult, MetaValidationResult, TrainParams, errorDetail, logsSocketUrl } from "../../api";
+import { api, ApiError, CompatResult, MetaValidationResult, TrainParams, errorDetail, logsSocketUrl } from "../../api";
 import ServerOrUpload from "../ServerOrUpload";
 
 export interface ModelEntry {
@@ -26,17 +26,30 @@ export default function Step4Models({ jobId, onDone, initialModels }: Props) {
   const [models, setModels] = useState<ModelEntry[]>(initialModels ?? []);
   const [showUpload, setShowUpload] = useState(false);
   const [showTrain, setShowTrain] = useState(false);
-  const [cancelError, setCancelError] = useState<string | null>(null);
+  // The last failed cancel or remove on a model card.
+  const [cardError, setCardError] = useState<string | null>(null);
 
   // Mark the model as failed here: a training socket that is open also gets
   // __TRAIN_DONE__<name>|cancelled, but there may be none (e.g. after a page reload).
   const cancelTraining = async (name: string) => {
-    setCancelError(null);
+    setCardError(null);
     try {
       await api.cancelTraining(jobId, name);
       updateModel(name, { status: "error" });
     } catch (e) {
-      setCancelError(`${name}: ${errorDetail(e)}`);  // 409: it started in the meantime
+      setCardError(`${name}: ${errorDetail(e)}`);  // 409: it started in the meantime
+    }
+  };
+
+  // Only drop the card once the backend has removed the model (409 while it is queued or training,
+  // e.g. started from another tab).
+  const removeModel = async (name: string) => {
+    setCardError(null);
+    try {
+      await api.removeModel(jobId, name);
+      setModels((prev) => prev.filter((x) => x.name !== name));
+    } catch (e) {
+      setCardError(`${name}: ${errorDetail(e)}`);
     }
   };
 
@@ -100,12 +113,12 @@ export default function Step4Models({ jobId, onDone, initialModels }: Props) {
       {models.length > 0 && (
         <div className="flex flex-col gap-3">
           <h3 className="font-bold text-sm uppercase tracking-wider text-slate-500">Models ready for audit</h3>
-          {cancelError && <p className="text-sm text-red-500">{cancelError}</p>}
+          {cardError && <p className="text-sm text-red-500">{cardError}</p>}
           {models.map((m) => <ModelCard key={m.name} model={m}
             onCancel={m.status === "queued" ? () => cancelTraining(m.name) : undefined}
             // A queued or running training would still run and bring the model back: cancel it first.
             onRemove={m.status === "queued" || m.status === "training" ? undefined
-              : () => { api.removeModel(jobId, m.name); setModels(prev => prev.filter(x => x.name !== m.name)); }} />)}
+              : () => removeModel(m.name)} />)}
         </div>
       )}
 
@@ -386,8 +399,16 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
     // Submit the whole batch first. The first log_seq marks where this batch's lines start in the
     // job log; the socket below streams from there, so it sees every line of the batch (even of a
     // model that finished before the socket connected) and nothing from earlier trainings.
+    // A model already queued or training (409, e.g. from another tab) is followed too: it stays
+    // queued here and settles on its __TRAIN_DONE__. That run started before this batch, so the
+    // socket then starts where the log stood before the first submission.
     const byName = new Map<string, TrainParams>();
     let since: number | undefined;
+    let before: number | undefined;
+    try {
+      before = (await api.getStatus(jobId)).log_seq;
+    } catch { /* only needed after a 409 */ }
+    let followsOtherRun = false;
     for (const params of toTrain) {
       // Mark only this batch as "queued" — don't touch already-ready models
       onAdded(entry(params, "queued"));
@@ -396,11 +417,16 @@ function TrainModelForm({ jobId, onAdded, existingCount, initialModels }: {
         byName.set(params.name, params);
         if (since === undefined) since = res.log_seq;
       } catch (e) {
-        // 409 (already queued or training) or 429 (too many trainings waiting): not submitted.
-        onAdded(entry(params, "error"));
+        if (e instanceof ApiError && e.status === 409 && before !== undefined) {
+          byName.set(params.name, params);
+          followsOtherRun = true;
+        } else {
+          onAdded(entry(params, "error"));  // 429 (too many trainings waiting) or another failure
+        }
         setTrainError(`${params.name}: ${errorDetail(e)}`);
       }
     }
+    if (followsOtherRun) since = before;
     if (byName.size === 0) {
       setTraining(false);
       return;

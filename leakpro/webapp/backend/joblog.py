@@ -1,3 +1,7 @@
+#
+# Copyright 2023-2026 Lindholmen Science Park AB
+# SPDX-License-Identifier: Apache-2.0
+#
 """Per-job logs: a broadcast buffer per job, and routing of output to the job that produced it.
 
 **Routing.** Training and audits run in worker threads of one process, so swapping the process-wide
@@ -15,7 +19,9 @@ Threads that a job starts itself do not inherit the sink; their output goes to t
 
 **Broadcast.** :class:`JobLog` keeps the last ``LEAKPRO_WEBAPP_LOG_LINES`` lines of a job, each with a
 sequence number. Every reader (WebSocket) keeps its own cursor, so several tabs on one job all get
-every line, and a late reader gets the buffered history first.
+every line, and a late reader gets the buffered history first. Lines are client-visible, so a log
+made with ``job_dir`` passes each one through :func:`errors.redact_paths` as it is written: paths in
+the job directory become relative, every other absolute path becomes ``<server path>``.
 """
 
 from __future__ import annotations
@@ -27,9 +33,10 @@ import itertools
 import logging
 import sys
 import threading
-from typing import Callable, Optional
+from pathlib import Path
+from typing import Callable, Optional, Union
 
-from .errors import NoTracebackFormatter
+from .errors import NoTracebackFormatter, path_redactor
 
 Sink = Callable[[str], None]
 
@@ -172,8 +179,10 @@ class JobLog:
     (threads) for more.
     """
 
-    def __init__(self, maxlen: int) -> None:
+    def __init__(self, maxlen: int, job_dir: Optional[Union[str, Path]] = None) -> None:
         self._lines: collections.deque[str] = collections.deque(maxlen=maxlen)
+        # Every line is shown to clients: redact server paths (e.g. in core log messages) on the way in.
+        self._redact = path_redactor(job_dir) if job_dir is not None else None
         self._next = 0  # sequence number of the next line appended
         self._cond = threading.Condition()
         self._async_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
@@ -185,7 +194,9 @@ class JobLog:
             return self._next
 
     def append(self, line: str) -> int:
-        """Add a line and wake every waiting reader; returns its sequence number."""
+        """Add a line (path-redacted if the log has a job_dir) and wake every waiting reader; returns its sequence number."""
+        if self._redact is not None:
+            line = self._redact(line)
         with self._cond:
             seq = self._next
             self._lines.append(line)

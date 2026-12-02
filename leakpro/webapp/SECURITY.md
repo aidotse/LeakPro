@@ -134,7 +134,9 @@ is not built yet (red-team finding F-20). What the backend does enforce today:
   be pointed at another job's files (`LEAKPRO_WEBAPP_DATA_ROOTS` defaults to
   `<repo>/examples`, not the whole repository);
 - each job's live log only contains that job's output, and every client on a
-  job sees all of it.
+  job sees all of it. Every line is path-redacted as it is written (paths in
+  the job directory become relative, others `<server path>`), including log
+  messages from LeakPro core.
 
 ## What is deliberately still possible
 
@@ -156,8 +158,10 @@ upload trusted files" is not an answer on its own.
   `np.load(..., allow_pickle=False)` or pandas and converted at the upload
   boundary into `data_converted.npz`, a LeakPro population written by
   `leakpro.utils.safe_io.save_population`. Every later step (training, the
-  compatibility check, the audit worker, the sample endpoints) reads that file
-  with `load_population`. Object arrays are rejected. Pickled datasets (`.pkl`)
+  compatibility check, the audit worker) reads that file with
+  `load_population`; the sample endpoints memory-map the one requested row
+  with `read_population_rows`, which refuses object arrays the same way.
+  Object arrays are rejected. Pickled datasets (`.pkl`)
   are refused with a 400; `MIGRATING_FROM_PICKLE.md` explains how to convert a
   file you created yourself.
 - **Weights** (`target_model.pt`): loaded only with

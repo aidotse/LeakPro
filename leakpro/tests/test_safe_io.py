@@ -788,6 +788,20 @@ def test_read_population_rows_plain_npz(tmp_path: Path) -> None:
     _rows_match_full_load(path)
 
 
+def test_read_population_rows_members_without_npy_suffix(tmp_path: Path) -> None:
+    """An .npz whose members are named without ".npy" (load_population reads it) is read row by row too."""
+    import io
+    import zipfile
+
+    path = tmp_path / "raw_names.npz"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as zf:
+        for name, array in (("data", np.random.rand(6, 4)), ("targets", np.arange(6))):
+            buf = io.BytesIO()
+            np.lib.format.write_array(buf, array, allow_pickle=False)
+            zf.writestr(name, buf.getvalue())
+    _rows_match_full_load(path)
+
+
 @pytest.mark.parametrize("index", [-1, 5, 10**12])
 def test_read_population_rows_out_of_range(tmp_path: Path, index: int) -> None:
     """Indices outside 0 <= index < n raise IndexError (no negative indexing)."""

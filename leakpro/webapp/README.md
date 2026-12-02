@@ -99,10 +99,10 @@ as the compatibility check) never inherit the token. The image sets `LEAKPRO_WEB
 | `LEAKPRO_WEBAPP_ORIGINS` | `localhost`/`127.0.0.1` on ports 5173 and 8000 | Comma-separated CORS and WebSocket origin allowlist. |
 | `LEAKPRO_WEBAPP_DATA_ROOTS` | `<repo>/examples` | Comma-separated directories the server-side `*-path` endpoints ("path on the server" in the UI) may read from. The jobs directory, the upload spool and the cache directory are always refused, even inside a data root. |
 | `LEAKPRO_WEBAPP_JOBS_DIR` | `<repo>/webapp_jobs` | Where jobs (uploads, models, results) are stored. |
-| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` (`/data/cache` in the image) | Runtime downloads and caches, kept out of the source tree (e.g. the built-in CIFAR-10 dataset, in `cifar/`, unless a copy already exists in `examples/mia/cifar/data`). |
+| `LEAKPRO_WEBAPP_CACHE_DIR` | `<repo>/webapp_cache` (`/data/cache` in the image) | Runtime downloads and caches, kept out of the source tree; the path endpoints always refuse it. The built-in CIFAR-10 dataset is downloaded to `cifar/` here, unless a complete copy already exists in `examples/mia/cifar/data`. |
 | `LEAKPRO_WEBAPP_LOG_LINES` | `5000` | Lines of each job's log kept in memory for the live log view. |
 | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap, enforced while the upload is received (`413`). |
-| `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. |
+| `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. A `TMPDIR` on another volume only needs room for the upload being received. |
 | `LEAKPRO_WEBAPP_JOB_TTL_DAYS` | `0` (off) | Delete jobs that have not changed for this many days. Checked at startup and then hourly; queued or running jobs are kept. Each deletion is logged. |
 | `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are unsafe** for now: concurrent audits share one Python process (`sys.path`, `sys.modules`, GPU memory). |
 | `LEAKPRO_WEBAPP_MAX_QUEUED` | `8` | Trainings, and separately audits, that may wait for a worker. Further `/train` or `/start` calls get `429`. |
@@ -122,13 +122,15 @@ on restart, running jobs are marked failed and queued audits go back to `pending
 ## Storage and deleting jobs
 
 Each job keeps its uploads, models and results in its own directory under `LEAKPRO_WEBAPP_JOBS_DIR`.
-Delete a job from the results page (the delete icon next to a past job in *Compare Sessions*) or
-with `DELETE /jobs/{id}`; this removes the directory for good. A job whose audit or training is
+Delete a job from the results page (the delete icon next to a session in *Compare Sessions*, which
+lists every job, finished or not) or with `DELETE /jobs/{id}`; this removes the directory for good. A job whose audit or training is
 queued or running cannot be deleted (`409`). Set `LEAKPRO_WEBAPP_JOB_TTL_DAYS` to delete old jobs
 automatically.
 
 Uploads in progress are spooled in `<jobs dir>/.tmp` (unless `TMPDIR` is set), so they count
-against the same disk and the same free-space reserve. Re-uploading a file replaces the old one
+against the same disk and the same free-space reserve. If `TMPDIR` points to another volume, an
+upload is refused (`507`) only when that volume has no room for it; the reserve applies to the jobs
+volume. Re-uploading a file replaces the old one
 only once the new upload is complete; a failed or oversized upload leaves the old file in place.
 
 ## Live logs

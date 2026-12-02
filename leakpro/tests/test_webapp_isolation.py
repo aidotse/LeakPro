@@ -280,6 +280,18 @@ class TestBroadcast:
             assert ws.receive_text() == "__TRAIN_DONE__m1|ready"
 
 
+def test_job_log_redacts_server_paths(tmp_path: Path) -> None:
+    """A job's log is client-visible: paths in the job become relative, other absolute paths hidden."""
+    from leakpro.webapp.backend import joblog
+
+    log = joblog.JobLog(10, job_dir=tmp_path / "job1")
+    log.put(f"Loaded population dataset from {tmp_path}/job1/data_converted.npz")
+    log.put("cannot open /srv/secret/weights.pt; see https://example.org/a/b (epoch 1/3)")
+    lines, _, _ = log.read(0)
+    assert lines == ["Loaded population dataset from data_converted.npz",
+                     "cannot open <server path>; see https://example.org/a/b (epoch 1/3)"]
+
+
 def test_startup_banner_states_trust_model() -> None:
     """The banner tells the operator that the token grants access to every job."""
     from leakpro.webapp.backend.security import startup_banner
