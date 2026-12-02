@@ -43,9 +43,7 @@ llm = ["torch>=2.6", "transformers", "datasets", "accelerate", "peft"]
 # resolves cleanly from PyPI. Run `python -m leakpro.utils.hardware_setup
 # --install` after installing the Habana SDK to pull these in.
 hpu = ["lightning-habana"]
-# transformers: `from leakpro import LeakPro` imports it (reporting -> fl_utils.save_text), and the
-# production image installs only .[mia,webapp].
-webapp = ["fastapi", "uvicorn[standard]", "python-multipart", "httpx", "pyarrow", "transformers"]
+webapp = ["fastapi", "uvicorn[standard]", "python-multipart", "httpx", "pyarrow"]
 dev = [
   "pytest",
   "pytest-cov",

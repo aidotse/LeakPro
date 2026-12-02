@@ -99,12 +99,17 @@ def _read_token() -> tuple[str, bool]:
     """``(token, generated)``: LEAKPRO_WEBAPP_TOKEN_FILE, else LEAKPRO_WEBAPP_TOKEN, else a random token.
 
     A configured token file that cannot be read, or is empty, stops the backend at startup rather
-    than silently falling back to another token.
+    than silently falling back to another token; so does a LEAKPRO_WEBAPP_TOKEN_FILE that is set but
+    holds only whitespace (an empty value counts as unset). The file is read as UTF-8 with an
+    optional byte-order mark, which e.g. PowerShell's ``Out-File -Encoding utf8`` writes.
     """
-    token_file = os.environ.get("LEAKPRO_WEBAPP_TOKEN_FILE", "").strip()
+    raw_file = os.environ.get("LEAKPRO_WEBAPP_TOKEN_FILE", "")
+    token_file = raw_file.strip()
+    if raw_file and not token_file:
+        raise RuntimeError("LEAKPRO_WEBAPP_TOKEN_FILE is set but blank; give the path of the token file")
     if token_file:
         try:
-            token = Path(token_file).read_text(encoding="utf-8").strip()
+            token = Path(token_file).read_text(encoding="utf-8-sig").strip()
         except (OSError, UnicodeDecodeError) as e:
             reason = e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__
             raise RuntimeError(f"LEAKPRO_WEBAPP_TOKEN_FILE: cannot read {token_file!r}: {reason}") from None
@@ -514,9 +519,11 @@ def startup_banner(host: str | None = None) -> str:
     if TOKEN_WAS_GENERATED:
         lines += [
             "",
-            "  No LEAKPRO_WEBAPP_TOKEN set — generated one for this run:",
+            "  No LEAKPRO_WEBAPP_TOKEN_FILE or LEAKPRO_WEBAPP_TOKEN set — generated one for this run:",
             f"      {API_TOKEN}",
-            "  Paste it into the web UI when prompted, or set the variable to pin it.",
+            "  Paste it into the web UI when prompted. It changes on every restart (the UI then gets",
+            "  401 until you paste the new one): pin it with LEAKPRO_WEBAPP_TOKEN_FILE (preferred, e.g.",
+            "  docker-compose.secret.yml) or LEAKPRO_WEBAPP_TOKEN.",
         ]
     lines += [
         "",

@@ -32,27 +32,25 @@ The UI asks for the token once and keeps it in the browser's `localStorage`.
 
 ### Docker Compose
 
-```bash
-cd leakpro/webapp
-docker compose up --build              # UI on http://127.0.0.1:5173
-docker compose logs backend            # shows the generated token
-```
-
-Both services are published on `127.0.0.1` only.
-
-**Token as a Docker secret (recommended).** An environment variable (`LEAKPRO_WEBAPP_TOKEN`) shows
-up in `docker inspect`. Instead, put the token in a file and add `docker-compose.secret.yml`, which
-mounts it as a secret and points `LEAKPRO_WEBAPP_TOKEN_FILE` at it:
+Run it with the token in a file, passed to the backend as a Docker secret by
+`docker-compose.secret.yml` (which points `LEAKPRO_WEBAPP_TOKEN_FILE` at it):
 
 ```bash
 cd leakpro/webapp
 mkdir -p secrets && chmod 700 secrets
 python -c 'import secrets; print(secrets.token_urlsafe(32))' > secrets/webapp_token
 chmod 644 secrets/webapp_token   # readable by the container user (uid 10001); the 700 dir keeps others out
-docker compose -f docker-compose.yml -f docker-compose.secret.yml up --build
+docker compose -f docker-compose.yml -f docker-compose.secret.yml up --build   # UI on http://127.0.0.1:5173
 ```
 
-`secrets/` is excluded from git and from the image build.
+Paste the contents of `secrets/webapp_token` into the UI when it asks. `secrets/` is excluded from
+git and from the image build. Both services are published on `127.0.0.1` only.
+
+**Without a token file** (`docker compose up --build`, a quick try), the backend generates a token
+and prints it to `docker compose logs backend`. That token changes **every time the container
+restarts**, including the automatic restart after the memory limit stops it, and the UI then gets
+`401` until you paste the new one. Setting `LEAKPRO_WEBAPP_TOKEN` pins it, but an environment
+variable shows up in `docker inspect`; prefer the token file.
 
 **Plain `docker run`.** Publish the port on loopback: `-p 127.0.0.1:8000:8000`. With
 `-p 8000:8000` Docker listens on every interface of the host. Also pass `--init` (compose sets
@@ -61,8 +59,12 @@ piling up as zombies.
 
 **What the container hardening does.** The backend runs as the unprivileged user `leakpro` (uid
 10001). The code in `/app` belongs to root and the root filesystem is read-only, so uploaded code
-cannot modify the backend; only the jobs volume (`/data/jobs`), the cache volume (`/data/cache`) and
-`/tmp` are writable. Compose also runs an init process as PID 1 (`init: true`), drops all
+cannot modify the backend; only the jobs volume (`/data/jobs`), the cache volume (`/data/cache`),
+`/tmp` and Docker's `/dev/shm` are writable. `PYTHONNOUSERSITE=1` stops Python from loading
+packages or `.pth` files from the user site directory under `HOME` (which is on the writable cache
+volume), so code planted there does not run in later processes. At startup the backend checks that
+the jobs and cache folders are writable and stops with a pointer to the fix below if they are not.
+Compose also runs an init process as PID 1 (`init: true`), drops all
 capabilities, sets `no-new-privileges` and limits processes and threads (`LEAKPRO_WEBAPP_PIDS_LIMIT`,
 default `4096`) and memory (`LEAKPRO_WEBAPP_MEM_LIMIT`, default `16g`). The process limit counts
 threads: PyTorch starts about one thread per CPU core for every thread that trains or audits, so
@@ -82,8 +84,15 @@ docker compose run --rm --user root --cap-add CHOWN --entrypoint chown backend -
 ```
 
 The built-in CIFAR-10 dataset (used when a job has no dataset) is now downloaded into the cache
-directory (`<cache dir>/cifar`). A copy that earlier versions downloaded to
-`examples/mia/cifar/data` is still used, read-only, if it is there.
+directory (`<cache dir>/cifar`). A complete copy that earlier versions downloaded to
+`examples/mia/cifar/data` is still used, read-only, if it is there; an incomplete one is skipped and
+the dataset is downloaded into the cache directory instead.
+
+**Compatibility check and credentials.** `/check` runs `arch.py` without the backend's credential-
+like environment variables (see [SECURITY.md](SECURITY.md)), while training and audits run with
+them. An `arch.py` that needs one while it is imported, for example `HF_TOKEN` to download gated
+weights, fails the check even though it would train; load such weights in the model's methods, not
+at import time, or skip the check.
 
 ## Configuration
 

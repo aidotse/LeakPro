@@ -272,7 +272,7 @@ from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL
 from leakpro.schemas import MIAMetaDataSchema
 from leakpro.utils.safe_io import load_json, save_json
 
-from .checker import run_check
+from .checker import kill_running_checks, run_check
 from .errors import describe_exception
 from .dataio import convert_upload, load_dataset, read_sample
 from . import joblog
@@ -678,17 +678,39 @@ async def _expire_jobs_hourly() -> None:
         await asyncio.sleep(3600)
 
 
+def _require_writable(path: Path, setting: str) -> None:
+    """Stop startup with the fix if ``path`` cannot be written, e.g. a volume still owned by root.
+
+    Without this check a jobs volume from an image that ran as root makes the backend crash-loop on
+    the spool directory, or answer every upload with a 500.
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".write-check-"):
+            pass
+    except OSError as e:
+        uid = os.getuid() if hasattr(os, "getuid") else "?"
+        raise RuntimeError(
+            f"{setting} ({path}) is not writable by this process (uid {uid}): {e.strerror or e}. "
+            "If it is a volume created by an earlier image that ran as root, give it to uid 10001 "
+            "(see 'Upgrading an existing deployment' in leakpro/webapp/README.md)."
+        ) from None
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    spool = None if os.environ.get("TMPDIR") else JOBS_ROOT / ".tmp"
+    for path, setting in ((JOBS_ROOT, "LEAKPRO_WEBAPP_JOBS_DIR"), (spool, "the upload spool (<jobs dir>/.tmp)"),
+                          (CACHE_DIR, "LEAKPRO_WEBAPP_CACHE_DIR")):
+        if path is not None:
+            _require_writable(path, setting)
     _load_jobs()
     # Route print() output of training/audit threads to their own job's log (see joblog.py).
     joblog.install()
     # Spool multipart uploads on the jobs volume, where the upload cap and the free-space reserve
     # apply, instead of the system temp dir (often a RAM-backed tmpfs). TMPDIR still wins if set.
     previous_tempdir = tempfile.tempdir
-    if not os.environ.get("TMPDIR"):
-        spool = JOBS_ROOT / ".tmp"
-        spool.mkdir(parents=True, exist_ok=True)
+    if spool is not None:
         tempfile.tempdir = str(spool)
     expiry = asyncio.create_task(_expire_jobs_hourly()) if JOB_TTL_DAYS > 0 else None
     _logger.info("\n%s", startup_banner())
@@ -697,6 +719,8 @@ async def lifespan(_app: FastAPI):
     finally:
         if expiry is not None:
             expiry.cancel()
+        # /check subprocesses run in their own session, so the backend's Ctrl+C never reaches them.
+        kill_running_checks()
         tempfile.tempdir = previous_tempdir
         joblog.uninstall()
 
@@ -1171,11 +1195,6 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
             log_q.file = _train_log_file
 
             # ── Load CIFAR dataset & model, run training ────────────────────
-            # Read-only import path for the CIFAR example; nothing is written under the source tree.
-            cifar_dir = leakpro_root / "examples" / "mia" / "cifar"
-            if str(cifar_dir) not in _sys.path:
-                _sys.path.insert(0, str(cifar_dir))
-
             import torch
             import torch.nn as nn
             import torch.optim as optim
@@ -1194,20 +1213,28 @@ async def train_model(job_id: str, params: TrainParams) -> dict:
                 if not isinstance(dataset, torch.utils.data.Dataset):
                     raise ValueError(f"Loaded object is not a Dataset: {type(dataset)}")
             else:
-                # No dataset: the built-in CIFAR-10. A copy already in the example directory (where
-                # earlier versions downloaded it) is used read-only; otherwise it is downloaded into the
-                # cache dir (LEAKPRO_WEBAPP_CACHE_DIR), never into the source tree, which is read-only
-                # in the container.
+                # No dataset: the built-in CIFAR-10. A complete copy already in the example directory
+                # (where earlier versions downloaded it) is used read-only; otherwise it is downloaded
+                # into the cache dir (LEAKPRO_WEBAPP_CACHE_DIR), never into the source tree, which is
+                # read-only in the container.
                 import torchvision
                 import torchvision.transforms as T
-                if (_LEGACY_CIFAR_DIR / "cifar-10-batches-py").is_dir():
-                    cifar_root, download = _LEGACY_CIFAR_DIR, False
-                else:
-                    cifar_root, download = CACHE_DIR / "cifar", True
-                    cifar_root.mkdir(parents=True, exist_ok=True)
                 transform = T.Compose([T.ToTensor(), T.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))])
-                dataset = torchvision.datasets.CIFAR10(root=str(cifar_root), train=True, download=download,
-                                                       transform=transform)
+                dataset = None
+                if (_LEGACY_CIFAR_DIR / "cifar-10-batches-py").is_dir():
+                    try:
+                        # download=False still checks every file's checksum, so a partial copy (e.g. from
+                        # an interrupted extraction) is rejected here instead of failing every job.
+                        dataset = torchvision.datasets.CIFAR10(root=str(_LEGACY_CIFAR_DIR), train=True,
+                                                               download=False, transform=transform)
+                    except (RuntimeError, OSError):
+                        log_q.put("[train] The CIFAR-10 copy in examples/mia/cifar/data is incomplete; "
+                                  "downloading it into the cache directory instead")
+                if dataset is None:
+                    cifar_root = CACHE_DIR / "cifar"
+                    cifar_root.mkdir(parents=True, exist_ok=True)
+                    dataset = torchvision.datasets.CIFAR10(root=str(cifar_root), train=True, download=True,
+                                                           transform=transform)
 
             # Split dataset into non-overlapping train and test subsets
             import random as _random

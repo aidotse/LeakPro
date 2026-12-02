@@ -6,6 +6,7 @@ without the webapp's settings or credentials.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import logging
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -210,14 +212,23 @@ CHECK_TIMEOUT_S = 60
 # reach the check; a credential under an unusual name can still get through.
 _SECRET_ENV = re.compile(
     r"^LEAKPRO_WEBAPP_|^AWS_|^AZURE_|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|API_?KEY|_KEY$|_KEY_ID$"
-    r"|_PAT$|_DSN$|_URL$|CONNECTION_STRING",
+    r"|_PAT$|_DSN$|_URL$|_URI$|_PASS$|_PWD$|CONNECTION_STRING",
     re.IGNORECASE,
 )
+# Proxy settings (HTTP_PROXY, https_proxy, ...) stay, since a check may need them to download weights,
+# unless their value embeds a user name and password ("http://user:pass@proxy:3128").
+_PROXY_ENV = re.compile(r"_PROXY$", re.IGNORECASE)
+_HAS_USERINFO = re.compile(r"^(?:[a-z][a-z0-9+.-]*://)?[^/@\s]+@", re.IGNORECASE)
 
 
 def _child_env() -> dict[str, str]:
-    """This process's environment minus webapp settings and credentials (PATH, HOME, CUDA_* stay)."""
-    return {k: v for k, v in os.environ.items() if not _SECRET_ENV.search(k)}
+    """This process's environment minus webapp settings and credentials (PATH, HOME, CUDA_* stay).
+
+    The check therefore also lacks credentials that training and audits have, such as ``HF_TOKEN``:
+    an ``arch.py`` that downloads gated weights while it is imported fails the check.
+    """
+    return {k: v for k, v in os.environ.items()
+            if not _SECRET_ENV.search(k) and not (_PROXY_ENV.search(k) and _HAS_USERINFO.search(v))}
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
@@ -269,8 +280,27 @@ def _wait_and_kill_group(proc: subprocess.Popen) -> None:
 
 
 def _read_output(stream: BinaryIO) -> str:
+    """Return everything the check wrote to ``stream`` (a temporary file), decoded as UTF-8."""
     stream.seek(0)
     return stream.read().decode("utf-8", errors="replace")
+
+
+# Checks whose subprocess is running, so their process groups can be killed when the backend stops:
+# with start_new_session=True a Ctrl+C on the backend no longer reaches them.
+_running: set[subprocess.Popen] = set()
+_running_lock = threading.Lock()
+
+
+def kill_running_checks() -> None:
+    """Kill the process group of every check that is still running (called when the backend stops)."""
+    with _running_lock:
+        procs = list(_running)
+    for proc in procs:
+        _kill_group(proc)
+
+
+# Also on interpreter exit, for a backend that stops without running its shutdown hooks (a second Ctrl+C).
+atexit.register(kill_running_checks)
 
 
 def run_check(
@@ -313,8 +343,23 @@ def run_check(
                 env=_child_env(),
                 start_new_session=True,  # own process group, so the whole tree can be killed
             )
-            _wait_and_kill_group(proc)
+            with _running_lock:
+                _running.add(proc)
+            try:
+                _wait_and_kill_group(proc)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                with _running_lock:
+                    _running.discard(proc)
             stdout, stderr = _read_output(out_file), _read_output(err_file)
+        if timed_out:
+            # What the check printed before it was killed shows where it hung: server log only.
+            eid = new_error_id()
+            logger.error("Compatibility check timed out after %ss (error id %s); subprocess stderr:\n%s",
+                         CHECK_TIMEOUT_S, eid, stderr)
+            return CompatResult(ok=False, error=f"Compatibility check timed out (>{CHECK_TIMEOUT_S}s) (error id {eid})")
         raw = stdout.strip()
         data = json.loads(raw) if raw else None
         if data is None or not data.get("ok") or data.get("sample_error"):
@@ -328,8 +373,6 @@ def run_check(
                 if data.get(key):
                     data[key] = f"{data[key]} (error id {eid})"
         return CompatResult(**data)
-    except subprocess.TimeoutExpired:
-        return CompatResult(ok=False, error=f"Compatibility check timed out (>{CHECK_TIMEOUT_S}s)")
     except Exception as e:
         return CompatResult(ok=False, error=client_error(e, "Compatibility check failed", job_dir))
     finally:

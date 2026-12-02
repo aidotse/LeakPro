@@ -23,7 +23,7 @@ in formats that cannot run code (see below). Nothing in the backend uses
 | Control | Default | Override |
 |---|---|---|
 | Bearer token on every `/jobs` route | generated per run, printed at startup | `LEAKPRO_WEBAPP_TOKEN_FILE` (preferred, e.g. a Docker secret) or `LEAKPRO_WEBAPP_TOKEN` |
-| `LEAKPRO_WEBAPP_*` removed from the environment after startup; `/check` subprocess gets no credentials and its whole process group is killed | always | none |
+| `LEAKPRO_WEBAPP_*` removed from the environment after startup; the `/check` subprocess's environment has no credential-like variables, and its whole process group is killed (not a sandbox: see below) | always | none |
 | Container: non-root user, read-only code and root filesystem, init process, no capabilities, `no-new-privileges`, process/thread and memory limits | `docker-compose.yml` | `LEAKPRO_WEBAPP_PIDS_LIMIT` (default 4096), `LEAKPRO_WEBAPP_MEM_LIMIT` |
 | CORS + WebSocket origin allowlist | `localhost:5173`, `localhost:8000` | `LEAKPRO_WEBAPP_ORIGINS` |
 | Server-side path endpoints confined | `<repo>/examples`; the job store, upload spool and cache are always refused | `LEAKPRO_WEBAPP_DATA_ROOTS` |
@@ -100,20 +100,31 @@ The image runs the backend as an unprivileged user (uid 10001) with the code in
 `/app` root-owned; compose makes the root filesystem read-only, runs an init
 process that reaps orphaned processes, drops all capabilities, sets
 `no-new-privileges` and limits processes (threads included) and memory. Only
-`/data/jobs`, `/data/cache` and `/tmp` are writable. So code uploaded for an
-audit cannot rewrite the backend, persist in the image, or use root inside the
-container.
+`/data/jobs`, `/data/cache`, `/tmp` and Docker's `/dev/shm` are writable, and
+`PYTHONNOUSERSITE=1` keeps Python from running packages or `.pth` files from the
+user site directory under `HOME` (on the cache volume). So code uploaded for an
+audit cannot rewrite the backend, plant code that runs in later Python
+processes, persist in the image, or use root inside the container.
 
 It still runs **inside the backend process**, with network access: it can read
 the token (`security.API_TOKEN`) and every job. The `/check` endpoint runs
-`arch.py` in a separate process without the token or other credential-like
-variables (names containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`,
-`API_KEY`, ending in `_KEY`, `_PAT`, `_URL`, ...) in its environment and kills
-the whole process group after 60 s, but that is not a sandbox either: the filter
-is a denylist, and a secret under an unusual name still gets through.
+`arch.py` in a separate process whose *environment* has no token or other
+credential-like variables (names containing `TOKEN`, `SECRET`, `PASSWORD`,
+`CREDENTIAL`, `AUTH`, `API_KEY`, ending in `_KEY`, `_PAT`, `_URL`, `_URI`,
+`_PASS`, `_PWD`, ..., and proxy settings that embed a password) and kills the
+whole process group after 60 s. That is not a sandbox either: the filter is a
+denylist, so a secret under an unusual name still gets through, and the check
+runs as the same user, so it can read whatever the backend can, including the
+token file (`chmod 644` so that user can read it), `/proc/<backend pid>/environ`
+and every job. Because the check has fewer credentials than training and audits,
+an `arch.py` that needs one at import time (e.g. `HF_TOKEN` for gated weights)
+fails the check but trains.
+
 `LEAKPRO_WEBAPP_*` variables are removed from the environment at startup, but
-`/proc/<pid>/environ` keeps the values the process started with, so prefer the
-token file. Real isolation needs one sandboxed, network-less process per job
+`/proc/<pid>/environ` keeps the values the process started with. A token file
+keeps the token out of `docker inspect`, process listings and that environment
+dump; it does not hide it from code running as the backend's user, which can
+read the file. Real isolation needs one sandboxed, network-less process per job
 with access to its own job only (F-20).
 
 ## Trust model: one token = one operator = every job

@@ -22,6 +22,9 @@ RUN pip install --no-cache-dir -e ".[mia,webapp]" \
  && chmod -R go-w /app
 
 # Everything the backend writes at run time lives under /data, owned by the runtime user.
+# PYTHONNOUSERSITE: HOME is on the writable, persistent cache volume, and Python would otherwise put
+# ~/.local/lib/pythonX.Y/site-packages first on sys.path and run any .pth file in it at startup, so
+# uploaded code could plant code there that runs in the backend after the next restart.
 RUN mkdir -p /data/jobs /data/cache/home && chown -R leakpro:leakpro /data
 ENV HOME=/data/cache/home \
     XDG_CACHE_HOME=/data/cache \
@@ -29,6 +32,7 @@ ENV HOME=/data/cache/home \
     HF_HOME=/data/cache/hf \
     MPLCONFIGDIR=/data/cache/mpl \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONNOUSERSITE=1 \
     LEAKPRO_WEBAPP_JOBS_DIR=/data/jobs \
     LEAKPRO_WEBAPP_CACHE_DIR=/data/cache \
     LEAKPRO_WEBAPP_DATA_ROOTS=/app/examples
