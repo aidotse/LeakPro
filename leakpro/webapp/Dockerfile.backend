@@ -1,22 +1,55 @@
 FROM python:3.10-slim
 
+# Runtime user. It owns only /data (jobs and caches); the code in /app stays root-owned and
+# read-only for it, so uploaded code running in the backend cannot modify the backend itself.
+RUN groupadd --system --gid 10001 leakpro \
+ && useradd --system --uid 10001 --gid leakpro --no-create-home --home-dir /data/cache/home \
+        --shell /usr/sbin/nologin leakpro
+
 WORKDIR /app
 
 # Install system deps
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 
-# Copy repo
+# Copy repo (see .dockerignore: no job data, secrets or local environments)
 COPY . .
 
-# Install LeakPro + webapp backend deps. Use the [webapp] extras group so this
-# list cannot drift from pyproject.toml (pyyaml is already a base dependency).
-RUN pip install --no-cache-dir -e ".[dev,webapp]"
+# Production dependencies only: LeakPro's MIA extras plus the webapp server, no test or dev tooling.
+# The install stays editable because the backend expects the repository layout at /app
+# (examples/ is the default data root). Byte-compiled at build time, as /app is read-only at run time.
+RUN pip install --no-cache-dir -e ".[mia,webapp]" \
+ && python -m compileall -q /app/leakpro \
+ && chmod -R go-w /app
+
+# Everything the backend writes at run time lives under /data, owned by the runtime user.
+# PYTHONNOUSERSITE: HOME is on the writable, persistent cache volume, and Python would otherwise put
+# ~/.local/lib/pythonX.Y/site-packages first on sys.path and run any .pth file in it at startup, so
+# uploaded code could plant code there that runs in the backend after the next restart.
+RUN mkdir -p /data/jobs /data/cache/home && chown -R leakpro:leakpro /data
+ENV HOME=/data/cache/home \
+    XDG_CACHE_HOME=/data/cache \
+    TORCH_HOME=/data/cache/torch \
+    HF_HOME=/data/cache/hf \
+    MPLCONFIGDIR=/data/cache/mpl \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONNOUSERSITE=1 \
+    LEAKPRO_WEBAPP_JOBS_DIR=/data/jobs \
+    LEAKPRO_WEBAPP_CACHE_DIR=/data/cache \
+    LEAKPRO_WEBAPP_DATA_ROOTS=/app/examples
+
+USER leakpro
 
 EXPOSE 8000
 
+# Any HTTP answer below 500 from the unauthenticated "/" means the server is up (it is a 404 here:
+# the SPA is served by the frontend container).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python", "-c", "import sys, urllib.request, urllib.error\ntry:\n    urllib.request.urlopen('http://127.0.0.1:8000/', timeout=4)\nexcept urllib.error.HTTPError as e:\n    sys.exit(0 if e.code < 500 else 1)\nexcept Exception:\n    sys.exit(1)"]
+
 # The container binds 0.0.0.0 because it has its own network namespace; the
 # host-side exposure is controlled by docker-compose, which publishes this port
-# on 127.0.0.1 only. Do not publish it on a public interface: this backend
-# deserializes user models and executes user-supplied Python by design.
+# on 127.0.0.1 only. With plain `docker run`, publish it the same way
+# (`-p 127.0.0.1:8000:8000`; `-p 8000:8000` listens on every interface).
+# This backend executes user-supplied Python (arch.py, handler.py) by design.
 # See leakpro/webapp/SECURITY.md.
 CMD ["uvicorn", "leakpro.webapp.backend.main:app", "--host", "0.0.0.0", "--port", "8000"]

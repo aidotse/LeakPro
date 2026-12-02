@@ -9,7 +9,6 @@ from typing import BinaryIO, List, Union
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
-from transformers import LongformerTokenizerFast
 
 
 def validate_tokens(original_dataloader: DataLoader, recreated_dataloader: DataLoader, name: str = "examples") -> None:
@@ -44,6 +43,10 @@ def save_text(tensor: Union[torch.Tensor, List[torch.Tensor]],
         fp (string or file object): A filename or a file object.
 
      """
+     # Imported here, not at module level: this module is imported by leakpro.metrics (and so by
+     # `from leakpro import LeakPro`), and only text attacks need transformers.
+     from transformers import LongformerTokenizerFast
+
      bert = "allenai/longformer-base-4096"
      tokenizer = LongformerTokenizerFast.from_pretrained(bert)
      with open(fp, "w", encoding="utf-8") as f:
