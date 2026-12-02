@@ -135,9 +135,9 @@ def test_sampling_has_no_top_k_filter_by_default() -> None:
     assert ExpansionConfig().top_k is None
 
 
-def test_temp_decay_samples_from_top_40_without_nucleus_filter() -> None:
-    # Carlini et al.'s top-n 40; explicit values still win
+def test_temp_decay_samples_from_top_50_with_nucleus_filter() -> None:
+    # top-50 plus the nucleus filter of the other strategies; explicit values still win
     cfg = GenStrategyConfig(type="temp_decay")
-    assert (cfg.top_k, cfg.top_p) == (40, 1.0)
-    cfg = GenStrategyConfig(type="temp_decay", top_k=0, top_p=0.95)
-    assert (cfg.top_k, cfg.top_p) == (0, 0.95)
+    assert (cfg.top_k, cfg.top_p) == (50, 0.95)
+    cfg = GenStrategyConfig(type="temp_decay", top_k=0, top_p=0.9)
+    assert (cfg.top_k, cfg.top_p) == (0, 0.9)

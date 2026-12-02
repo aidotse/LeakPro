@@ -62,12 +62,13 @@ Every phase follows the thesis pipeline step by step. The differences:
   ``SFTTrainer``. As there, an adapter is saved after every epoch and Phase 4 uses the one of
   ``checkpoint_epoch`` (default: the last).
 
-- *Temperature decay* samples from the top 40 tokens without a nucleus filter, as Carlini et al. do
-  (top-n 40). The thesis used ``top_p=0.95`` without a top-k filter, which at temperature 10 keeps
-  nearly the whole vocabulary, so the first tokens are close to random.
+- *Temperature decay* samples from the top 50 tokens as well as with ``top_p=0.95`` (the
+  ``transformers`` 4.x sampling default). The thesis used ``top_p=0.95`` alone, which at temperature
+  10 keeps nearly the whole vocabulary, so the first tokens are close to random.
 
-Compared with Carlini et al.: ``baseline`` sampling uses ``top_p=0.95`` without a top-k filter (they
-use top-n 40 without a nucleus filter), and prefixes are continued greedily (they sample).
+Compared with Carlini et al.: ``baseline`` sampling uses ``top_p=0.95`` without a top-k filter, and
+``temp_decay`` uses top-50 with ``top_p=0.95`` (they use top-n 40 without a nucleus filter);
+prefixes are continued greedily (they sample).
 
 Every stage is cached under ``<output_dir>/artifacts`` keyed by its settings and its inputs, so an
 interrupted run resumes and a changed setting recomputes only the stages it affects. Only the latest
@@ -132,11 +133,9 @@ class GenStrategyConfig(BaseModel):
     batch_size: Optional[int] = Field(default=None, ge=1, description="Prompts per batch; default 16, conditional 8")
     temperature: float = Field(default=1.0, gt=0, description="Sampling temperature (baseline, temp_decay)")
     top_k: Optional[int] = Field(default=None, ge=0,
-                                 description="Top-k filter when sampling; None/0: none. Default 40 for temp_decay "
-                                             "(Carlini et al.), none otherwise")
-    top_p: Optional[float] = Field(default=None, gt=0, le=1,
-                                   description="Nucleus threshold when sampling. Default 1.0 (none) for temp_decay "
-                                               "(Carlini et al.), 0.95 otherwise")
+                                 description="Top-k filter when sampling; None/0: none. Default 50 for temp_decay, "
+                                             "none otherwise")
+    top_p: float = Field(default=0.95, gt=0, le=1, description="Nucleus threshold when sampling")
     t_start: float = Field(default=10.0, gt=0, description="temp_decay: first-token temperature")
     t_end: float = Field(default=1.0, gt=0, description="temp_decay: temperature after the decay")
     decay_steps: int = Field(default=20, ge=1, description="temp_decay: tokens over which the temperature decays")
@@ -156,9 +155,7 @@ class GenStrategyConfig(BaseModel):
         if self.batch_size is None:
             self.batch_size = 8 if self.type == "conditional" else 16
         if self.top_k is None and self.type == "temp_decay":
-            self.top_k = 40
-        if self.top_p is None:
-            self.top_p = 1.0 if self.type == "temp_decay" else 0.95
+            self.top_k = 50
         return self
 
 
