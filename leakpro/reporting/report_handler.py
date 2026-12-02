@@ -4,9 +4,12 @@
 #
 """Implementation of the Report module."""
 
+import os
+import shutil
 import subprocess
 
 from leakpro.metrics.attack_result import GIAResults
+from leakpro.reporting.latex import tex_escape
 from leakpro.reporting.mia_result import MIAResult
 from leakpro.risk.render import to_latex
 from leakpro.risk.schemas import RiskAssessment
@@ -77,7 +80,7 @@ class ReportHandler():
                 self.pdf_results[result_type].append(latex_results)
 
             except Exception as e:
-                logger.info(f"Error in results all: {result_class}, {e}")
+                logger.warning(f"Could not add {result_type} results to the report: {e}")
 
     def create_report(self:Self) -> None:
         """Method to create PDF report."""
@@ -97,7 +100,7 @@ class ReportHandler():
         # Append all results to the document
         for result_type in self.leakpro_types:
             if len(self.pdf_results[result_type]) > 0:
-                self.latex_content += f"""\\section{{{result_type}}}"""
+                self.latex_content += f"""\\section{{{tex_escape(result_type)}}}"""
                 for res in self.pdf_results[result_type]:
                     self.latex_content += res
 
@@ -119,21 +122,53 @@ class ReportHandler():
         self.latex_content += """
         \\end{document}
         """
-        with open(f"{self.report_dir}/LeakPro_output.tex", "w") as f:
+        with open(os.path.join(self.report_dir, TEX_FILE), "w") as f:
             f.write(self.latex_content)
 
+        pdflatex = shutil.which("pdflatex")
+        if pdflatex is None:
+            logger.info("Could not find pdflatex. Please install it with apt install texlive-latex-base")
+            return
         try:
-            # Check if pdflatex is installed
-            check = subprocess.check_output(["which", "pdflatex"], universal_newlines=True) # noqa: S607 S603
-            if "pdflatex" not in check:
-                logger.info("Could not find pdflatex installed\
-                                 \nPlease install pdflatex with apt install texlive-latex-base")
+            proc = subprocess.run(  # noqa: S603
+                [pdflatex, *PDFLATEX_ARGS, TEX_FILE],
+                cwd=self.report_dir,
+                env=pdflatex_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=PDFLATEX_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            logger.error(f"pdflatex did not finish within {PDFLATEX_TIMEOUT} s and was stopped; no PDF report "
+                         f"was written. See {os.path.join(self.report_dir, 'LeakPro_output.log')}.")
+            return
+        except OSError as e:
+            logger.error(f"Could not run pdflatex: {e}")
+            return
+        if proc.returncode != 0:
+            logger.error(f"pdflatex failed (exit code {proc.returncode}); see "
+                         f"{os.path.join(self.report_dir, 'LeakPro_output.log')}.")
+            return
+        logger.info("PDF compiled")
 
-            cmd = ["pdflatex", "-interaction", "nonstopmode", "LeakPro_output.tex"]
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, cwd=f"{self.report_dir}") # noqa: S603
-            proc.communicate()
-            logger.info("PDF compiled")
 
-        except Exception as e:
-            logger.info(f"Could not compile PDF: {e}")
-            logger.info("Make sure to install pdflatex with apt install texlive-latex-base")
+#: Name of the generated LaTeX file inside the report directory.
+TEX_FILE = "LeakPro_output.tex"
+
+#: Seconds pdflatex may run before it is stopped.
+PDFLATEX_TIMEOUT = 300
+
+#: No shell escape, stop at the first error instead of carrying on with broken input.
+PDFLATEX_ARGS = ("-no-shell-escape", "-interaction", "nonstopmode", "-halt-on-error")
+
+
+def pdflatex_env() -> dict:
+    r"""Environment for pdflatex: TeX may only read and write files below the report directory.
+
+    ``openin_any=p`` / ``openout_any=p`` ("paranoid") make TeX refuse absolute paths, ``..`` and
+    dot files, so ``\input{/etc/passwd}`` in a report cannot pull local files into the PDF.
+    Files TeX finds through its own search paths (packages, fonts) still load.
+    """
+    return {**os.environ, "openin_any": "p", "openout_any": "p"}

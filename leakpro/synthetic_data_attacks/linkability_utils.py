@@ -12,9 +12,11 @@ import numpy as np
 from pandas import DataFrame
 from pydantic import BaseModel
 
+from leakpro.reporting.latex import safe_figure_path, tex_escape
 from leakpro.synthetic_data_attacks.anonymeter.evaluators.linkability_evaluator import LinkabilityEvaluator
 from leakpro.synthetic_data_attacks.utils import load_res_json_file, save_res_json_file
 from leakpro.utils.import_helper import List, Self, Union
+from leakpro.utils.names import join_inside, safe_component
 
 
 def aux_assert_input_values_get_combs_2_buckets(*, cols: List, buck1_nr: int, buck2_nr: int) -> None:
@@ -223,14 +225,15 @@ class LinkabilityResults(BaseModel):
         if not os.path.exists(path):
             os.makedirs("../../leakpro_output/results/")
         # Save the results to a file
-        if not os.path.exists(f"{path}/{name}/{id}"):
-            os.makedirs(f"{path}/{name}/{id}")
-        with open(f"{path}/{name}/{id}/data.json", "w") as f:
+        save_path = join_inside(path, safe_component(name, "name"), id)
+        if not os.path.exists(save_path):
+            os.makedirs(save_path)
+        with open(os.path.join(save_path, "data.json"), "w") as f:
             json.dump(data, f)
         self.plot(show=False,
                   save=True,
-                  save_path=f"{path}",
-                  save_name=f"{name}/{id}/{name}")
+                  save_path=save_path,
+                  save_name=name)
 
     @staticmethod
     def load(data: dict) -> "LinkabilityResults":
@@ -270,9 +273,9 @@ class LinkabilityResults(BaseModel):
         def _latex(save_name: str) -> str:
             """Latex method for LinkabilityResults."""
             return f"""
-            \\subsection{{{" ".join(save_name.split("_"))}}}
+            \\subsection{{{tex_escape(" ".join(save_name.split("_")))}}}
             \\begin{{figure}}[ht]
-            \\includegraphics[width=0.8\\textwidth]{{{save_name}}}
+            \\includegraphics[width=0.8\\textwidth]{{{safe_figure_path(save_name)}}}
             \\caption{{Original}}
             \\end{{figure}}
             """

@@ -14,6 +14,7 @@ from torch.utils.data._utils.collate import default_collate, default_convert
 
 from leakpro.risk.schemas import UseCaseProfile
 from leakpro.utils.logger import logger
+from leakpro.utils.names import safe_component
 from leakpro.utils.safe_io import encode_param, normalize_param
 from leakpro.utils.seed import MAX_SEED
 
@@ -421,6 +422,12 @@ class MIAResultSchema(BaseModel):
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")  # Prevent extra fields
 
+    @field_validator("result_name", "id")
+    @classmethod
+    def _safe_name(cls, value: str, info: Any) -> str:  # noqa: ANN401
+        """Names and ids become directory names and LaTeX text: one safe path component only."""
+        return safe_component(value, info.field_name)
+
 class MinvResultSchema(BaseModel):
     """Schema for the Minv attack results."""
 
@@ -430,3 +437,9 @@ class MinvResultSchema(BaseModel):
     metrics: Dict[str, Any] = Field(..., description="Reconstruction metrics")
 
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")  # Prevent extra fields
+
+    @field_validator("name", "id")
+    @classmethod
+    def _safe_name(cls, value: str, info: Any) -> str:  # noqa: ANN401
+        """Names and ids become directory names and LaTeX text: one safe path component only."""
+        return safe_component(value, info.field_name)
