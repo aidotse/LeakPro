@@ -7,6 +7,7 @@
 import inspect
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -16,6 +17,7 @@ from dotmap import DotMap
 
 from leakpro import LeakPro
 from leakpro.attacks.utils.shadow_model_handler import ShadowModelHandler
+from leakpro.leakpro import _shared_handlers_generation
 from leakpro.tests.constants import STORAGE_PATH, get_audit_config
 from leakpro.tests.input_handler.tabular_input_handler import TabularInputHandler
 from leakpro.tests.input_handler.tabular_utils import setup_tabular_test
@@ -76,6 +78,16 @@ def test_audit_refused_after_a_later_leakpro_replaced_the_handlers(config_path: 
         first.run_audit()
     assert second.run_audit() == []
     assert second.run_audit() == []  # running the same audit again is fine
+
+
+def test_only_audits_using_the_shared_handlers_are_refused_after_a_later_leakpro() -> None:
+    """GIA/MINV audits and MIA attacks that need neither handler record no generation, so they still run."""
+    no_handlers = SimpleNamespace(requires_shadow_models=False, requires_distillation_models=False)
+    uses_handlers = SimpleNamespace()  # AbstractMIA's defaults: both handlers required
+    mia_factory = SimpleNamespace(handlers_generation=7)
+    assert _shared_handlers_generation(SimpleNamespace(attack_factory=mia_factory, attacks=[no_handlers])) is None
+    assert _shared_handlers_generation(SimpleNamespace(attack_factory=mia_factory, attacks=[no_handlers, uses_handlers])) == 7
+    assert _shared_handlers_generation(SimpleNamespace(attack_factory=object(), attacks=[uses_handlers])) is None
 
 
 def test_audit_lock_released_after_a_failed_audit(config_path: str) -> None:

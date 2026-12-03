@@ -17,7 +17,6 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 
 from leakpro.attacks.attack_scheduler import AttackScheduler
-from leakpro.attacks.mia_attacks.attack_factory_mia import AttackFactoryMIA
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
 from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL_FILE, MIAHandler
 from leakpro.input_handler.minv_handler import MINVHandler
@@ -25,7 +24,7 @@ from leakpro.input_handler.modality_extensions.image_extension import ImageAugme
 from leakpro.reporting.report_handler import ReportHandler
 from leakpro.schemas import EvalOutput, LeakProConfig, MIAMetaDataSchema, TrainingOutput
 from leakpro.utils.conversion import dataloader_to_config, get_model_init_params, loss_to_config, optimizer_to_config
-from leakpro.utils.import_helper import Any, Self, Union
+from leakpro.utils.import_helper import Any, Optional, Self, Union
 from leakpro.utils.logger import add_file_handler, logger
 from leakpro.utils.safe_io import save_json, save_state_dict
 
@@ -46,6 +45,21 @@ def _exclusive_audit() -> Iterator[None]:
         yield
     finally:
         _AUDIT_LOCK.release()
+
+
+def _shared_handlers_generation(attack_scheduler: AttackScheduler) -> Optional[int]:
+    """Generation of the process-wide shadow/distillation model handlers, if this audit's attacks use them.
+
+    ``None`` when they do not (GIA/MINV audits, MIA audits of attacks that need neither handler):
+    such an audit is not affected when a later ``LeakPro`` object replaces the handlers.
+    """
+    factory = attack_scheduler.attack_factory
+    if not hasattr(factory, "handlers_generation"):
+        return None
+    uses_handlers = any(getattr(attack, "requires_shadow_models", True)
+                        or getattr(attack, "requires_distillation_models", True)
+                        for attack in attack_scheduler.attacks)
+    return factory.handlers_generation if uses_handlers else None
 
 
 modality_extensions = {"tabular": None,
@@ -91,17 +105,18 @@ class LeakPro:
         self.report_dir = f"{configs.audit.output_dir}/results"
         Path(self.report_dir).mkdir(parents=True, exist_ok=True)
 
-        # Set folder for logger
-        log_path = f"{configs.audit.output_dir}/{logger.name}.log"
-        add_file_handler(logger, log_path)
-
-        # Initialize handler and attack scheduler. Creating the attacks (re)initialises the
-        # process-wide shadow/distillation model handlers, so it must not happen while another
-        # audit runs.
-        self.handler = self.setup_handler(user_input_handler, configs, model_handler)
+        # Creating the attacks (re)initialises the process-wide shadow/distillation model handlers,
+        # so it must not happen while another audit runs. The lock is taken before the log file
+        # handler is attached, so a refused audit does not leave a handler on the shared logger.
         with _exclusive_audit():
+            # Set folder for logger
+            log_path = f"{configs.audit.output_dir}/{logger.name}.log"
+            add_file_handler(logger, log_path)
+
+            # Initialize handler and attack scheduler.
+            self.handler = self.setup_handler(user_input_handler, configs, model_handler)
             self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
-            self._handlers_generation = AttackFactoryMIA.handlers_generation
+            self._handlers_generation = _shared_handlers_generation(self.attack_scheduler)
 
     def setup_handler(self:Self, user_input_handler:AbstractInputHandler, configs:dict,
                       model_handler:AbstractInputHandler = None) -> None:
@@ -229,7 +244,8 @@ class LeakPro:
         does running an audit whose handlers were replaced by a ``LeakPro`` object created later.
         """
         with _exclusive_audit():
-            if AttackFactoryMIA.handlers_generation != self._handlers_generation:
+            if (self._handlers_generation is not None
+                    and self.attack_scheduler.attack_factory.handlers_generation != self._handlers_generation):
                 raise RuntimeError(
                     "Another LeakPro object was created after this one and replaced the shadow/distillation "
                     "model handlers this audit would use. Create the LeakPro object again right before "
