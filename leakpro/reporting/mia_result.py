@@ -19,8 +19,11 @@ from leakpro.reporting.report_utils import reduce_to_unique_labels
 from leakpro.schemas import MIAResultSchema
 from leakpro.utils.import_helper import Any, Self, Union
 from leakpro.utils.logger import logger
-from leakpro.utils.names import join_inside, safe_component
+from leakpro.utils.names import MAX_COMPONENT_LENGTH, join_inside, safe_component
 from leakpro.utils.save_load import hash_config
+
+#: Length of the config hash appended to the result name to form the result id.
+_ID_HASH_LENGTH = 16
 
 
 class MIAResult:
@@ -157,12 +160,14 @@ class MIAResult:
         self.true = np.ravel(true_membership)
         #: Population index per scored point (set by from_full_scores when the attack reports it).
         self.audit_indices = None
-        self.result_name = safe_component(result_name, "result_name")
+        # The id is "<result_name>-<16-char config hash>", so leave room for the suffix.
+        self.result_name = safe_component(result_name, "result_name",
+                                          max_length=MAX_COMPONENT_LENGTH - 1 - _ID_HASH_LENGTH)
         self.metadata = metadata
         self.result_config = self._safe_model_dump(self.metadata)
 
         # Generate a unique hash for the result based on its configuration.
-        hased_config = hash_config(self.result_config)[:16]
+        hased_config = hash_config(self.result_config)[:_ID_HASH_LENGTH]
         logger.info(f"Generated hash for {self.result_name} MIAResult config: {hased_config} with config: {self.result_config}")
         self.id = safe_component(f"{self.result_name}-{hased_config}", "result id")
 
@@ -596,7 +601,9 @@ class MIAResult:
         # Convert config to latex table input
         def config_latex_style(config: str) -> str:
             parts = [tex_escape("-".join(part.split("_"))) for part in config.split("-")[1:]]
-            return f"""\\shortstack{{{" \\\\ ".join(parts)}}}"""
+            # Join outside the f-string: a backslash inside a replacement field is a SyntaxError before Python 3.12.
+            stacked = " \\\\ ".join(parts)
+            return f"""\\shortstack{{{stacked}}}"""
 
         # Append all mia results to table
         for res in results:

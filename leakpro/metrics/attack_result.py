@@ -520,7 +520,9 @@ class MIAResult:
         # Convert config to latex table input
         def config_latex_style(config: str) -> str:
             parts = [tex_escape("-".join(part.split("_"))) for part in config.split("-")[1:]]
-            return f"""\\shortstack{{{" \\\\ ".join(parts)}}}"""
+            # Join outside the f-string: a backslash inside a replacement field is a SyntaxError before Python 3.12.
+            stacked = " \\\\ ".join(parts)
+            return f"""\\shortstack{{{stacked}}}"""
 
         # Append all mia results to table
         for res in results:

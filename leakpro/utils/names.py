@@ -20,23 +20,30 @@ from leakpro.utils.import_helper import Union
 #: Never ``/``, ``\``, NUL or other control characters, never a leading dot.
 SAFE_COMPONENT_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._\[\]-]{0,126}[A-Za-z0-9._\[\]-])?")
 
+#: Longest name ``SAFE_COMPONENT_RE`` accepts.
+MAX_COMPONENT_LENGTH = 128
 
-def safe_component(value: object, field: str) -> str:
+
+def safe_component(value: object, field: str, max_length: int = MAX_COMPONENT_LENGTH) -> str:
     """Return ``value`` if it is a safe single path component, else raise ``ValueError``.
 
     Args:
     ----
         value: The name to check.
         field: What the name is (used in the error message).
+        max_length: Longest allowed name, at most ``MAX_COMPONENT_LENGTH``. Lower it for a name
+            that will get a suffix appended, so the combined name still passes the check.
 
     Returns:
     -------
         The unchanged name.
 
     """
-    if not isinstance(value, str) or not SAFE_COMPONENT_RE.fullmatch(value) or ".." in value:
+    max_length = min(max_length, MAX_COMPONENT_LENGTH)
+    if (not isinstance(value, str) or not SAFE_COMPONENT_RE.fullmatch(value) or ".." in value
+            or len(value) > max_length):
         raise ValueError(
-            f"Invalid {field} {value!r}: use 1-128 letters, digits, spaces, '.', '_', '-', '[' or ']', "
+            f"Invalid {field} {value!r}: use 1-{max_length} letters, digits, spaces, '.', '_', '-', '[' or ']', "
             "starting with a letter or digit, without '..'"
         )
     return value

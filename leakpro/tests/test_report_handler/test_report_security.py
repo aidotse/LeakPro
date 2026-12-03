@@ -98,6 +98,22 @@ def test_constructor_rejects_unsafe_result_name() -> None:
         _result("../../x")
 
 
+def test_result_name_leaves_room_for_the_id_hash() -> None:
+    """The longest accepted result_name still gives a valid id; one more character is refused by name."""
+    assert len(_result("x" * 111).id) == 128
+    with pytest.raises(ValueError, match="Invalid result_name"):
+        _result("x" * 112)
+
+
+def test_safe_component_max_length() -> None:
+    assert safe_component("abc", "name", max_length=3) == "abc"
+    with pytest.raises(ValueError, match="1-2 letters"):
+        safe_component("abc", "name", max_length=2)
+    # max_length cannot raise the limit above what the pattern allows.
+    with pytest.raises(ValueError, match="1-128 letters"):
+        safe_component("x" * 129, "name", max_length=200)
+
+
 def test_create_results_does_not_write_outside_the_report_dir(tmp_path: Path) -> None:
     """A result whose id was changed after loading (as examples/mia/llm_mia/sweep_report.py does)."""
     report_dir = tmp_path / "report"
