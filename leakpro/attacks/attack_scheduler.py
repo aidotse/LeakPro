@@ -114,9 +114,18 @@ class AttackScheduler:
                 logger.error("Failed to import MINV attack module.")
                 raise ImportError("MINV attack module is not available.") from e
 
+        elif attack_type == "synthetic":
+            try:
+                from leakpro.attacks.ehr_attacks.attack_factory_ehr import AttackFactoryEHR  # noqa: I001, PLC0415
+                self.attack_factory = AttackFactoryEHR
+                logger.info("EHR synthetic-data attack factory loaded.")
+            except ImportError as e:
+                logger.error("Failed to import EHR attack module.")
+                raise ImportError("EHR attack module is not available.") from e
+
         else:
             logger.error(f"Unsupported attack type: {self.attack_type}")
-            raise ValueError(f"Unsupported attack type: {self.attack_type}. Must be 'mia' or 'gia'.")
+            raise ValueError(f"Unsupported attack type: {attack_type}. Must be one of 'mia', 'gia', 'minv' or 'synthetic'.")
 
     def add_attack(self:Self, attack: Any) -> None:
         """Add an attack to the list of attacks."""

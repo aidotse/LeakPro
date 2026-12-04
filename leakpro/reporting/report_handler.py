@@ -6,6 +6,7 @@
 
 import subprocess
 
+from leakpro.attacks.ehr_attacks.ehr_result import EHRResult
 from leakpro.metrics.attack_result import GIAResults
 from leakpro.reporting.mia_result import MIAResult
 from leakpro.risk.render import to_latex
@@ -20,7 +21,8 @@ ResultList = Union[list[MIAResult],
                     list[GIAResults],
                     list[SinglingOutResults],
                     list[InferenceResults],
-                    list[LinkabilityResults]
+                    list[LinkabilityResults],
+                    list[EHRResult]
                     ]
 
 # Report Handler
@@ -44,7 +46,8 @@ class ReportHandler():
                               "GIAResults" : GIAResults,
                               "SinglingOutResults" : SinglingOutResults,
                               "InferenceResults" : InferenceResults,
-                              "LinkabilityResults" : LinkabilityResults}
+                              "LinkabilityResults" : LinkabilityResults,
+                              "EHRResult" : EHRResult}
 
         # Initiate empty lists for the different types of LeakPro attack types
         for key in self.leakpro_types:
@@ -52,7 +55,10 @@ class ReportHandler():
 
         self.results = []
         for res in results:
-            assert isinstance(res, (MIAResult, GIAResults, InferenceResults, LinkabilityResults, SinglingOutResults))
+            assert isinstance(
+                res,
+                (MIAResult, GIAResults, InferenceResults, LinkabilityResults, SinglingOutResults, EHRResult),
+            ), "not a registered result type"
             self.results.append(res)
 
     def create_results(self:Self) -> None:

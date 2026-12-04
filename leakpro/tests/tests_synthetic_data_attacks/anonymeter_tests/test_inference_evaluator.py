@@ -235,3 +235,21 @@ def test_inference_evaluator_full_leak(aux_cols: List, secret: str) -> None:
     assert results.n_main_total == n_attacks
     assert results.n_naive_total == n_attacks
     assert results.n_main_success == n_attacks
+
+
+def test_inference_evaluator_reproducible_with_seed() -> None:
+    """Identical seed yields bit-identical inference results."""
+    ori = pd.DataFrame([["a", "b"], ["c", "d"], ["a", "d"], ["c", "b"]], columns=["c0", "c1"])
+    syn = pd.DataFrame([["a", "b"], ["c", "e"], ["a", "b"], ["c", "e"]], columns=["c0", "c1"])
+    kwargs: dict = dict(ori=ori, syn=syn, aux_cols=["c0"], secret="c1", n_attacks=4, n_jobs=1, seed=11)
+    first = InferenceEvaluator(**kwargs).evaluate()
+    second = InferenceEvaluator(**kwargs).evaluate()
+    assert first.pack_results() == second.pack_results()
+
+
+def test_inference_evaluator_seed_none_keeps_legacy_sampling() -> None:
+    """seed=None (default) still runs the unseeded legacy path."""
+    ori = pd.DataFrame([["a", "b"], ["c", "d"], ["a", "d"], ["c", "b"]], columns=["c0", "c1"])
+    results = InferenceEvaluator(ori=ori, syn=ori, aux_cols=["c0"], secret="c1", n_attacks=3, n_jobs=1).evaluate()
+    assert isinstance(results, EvaluationResults)
+    assert results.n_main_total == 3
