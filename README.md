@@ -193,6 +193,17 @@ LeakPro reads three files, none of which can execute code when loaded:
 LeakPro never loads pickle files (`.pkl`). If you have artefacts from an older version, see
 [MIGRATING_FROM_PICKLE.md](MIGRATING_FROM_PICKLE.md).
 
+**Keep `output_dir` private.** LeakPro caches shadow models, logits and other attack state in
+`output_dir` and reuses them in later audits. Loading them cannot execute code, but they are
+trusted for the *results*: anyone who can write to that directory can swap a cached model and
+change what the audit reports. Use a directory only the person running the audit can write to.
+
+**One audit at a time per process.** Audits share process-wide state (the shadow and distillation
+model handlers), so `run_audit()` raises `RuntimeError` while another audit runs in the same
+process, and when a `LeakPro` object created later has replaced the handlers its attacks use.
+Create each `LeakPro` object right before its `run_audit()`, and use separate processes to run
+audits in parallel.
+
 For full documentation see the **[LeakPro Wiki](https://github.com/aidotse/LeakPro/wiki)**:
 - [Attack Modules overview](https://github.com/aidotse/LeakPro/wiki/Attack-Modules)
 - [Membership Inference Attacks — implemented attacks & papers](https://github.com/aidotse/LeakPro/wiki/Membership-Inference-Attacks)

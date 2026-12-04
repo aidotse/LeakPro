@@ -145,9 +145,9 @@ class TestEndToEnd:
         leakpro, results, _ = audited
         # Run the real create_report, which writes the .tex before compiling; only pdflatex is stubbed.
         from leakpro.reporting import report_handler as report_module
-        monkeypatch.setattr(report_module.subprocess, "check_output", lambda *a, **k: "pdflatex")
-        monkeypatch.setattr(report_module.subprocess, "Popen",
-                            lambda *a, **k: type("Proc", (), {"communicate": lambda self: (None, None)})())
+        monkeypatch.setattr(report_module.shutil, "which", lambda *a, **k: "pdflatex")
+        monkeypatch.setattr(report_module.subprocess, "run",
+                            lambda *a, **k: type("Proc", (), {"returncode": 0})())
         assessment = assess_risk(results, UseCaseProfile(tolerated_fpr=E2E_ALPHA, n_subjects=100))
         ReportHandler(results=results, report_dir=leakpro.report_dir, risk_assessment=assessment).create_report()
 

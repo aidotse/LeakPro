@@ -7,6 +7,7 @@
 import json
 import os
 from collections import defaultdict
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -26,8 +27,10 @@ from torchvision.utils import save_image
 
 from leakpro.attacks.utils.diff_mi.setup import DiffMiConfig
 from leakpro.fl_utils.save_text import save_text, validate_tokens
+from leakpro.reporting.latex import safe_figure_path, tex_escape
 from leakpro.schemas import MinvResultSchema
 from leakpro.utils.import_helper import Any, List, Self
+from leakpro.utils.names import join_inside, safe_component
 
 ########################################################################################################################
 # METRIC_RESULT CLASS
@@ -163,13 +166,14 @@ class CombinedMetricResult:
 
         # Get the name for the attack configuration
         config_name = get_config_name(config["attack_list"][name])
+        save_path = join_inside(path, safe_component(name, "name"), f"{name}{config_name}")
 
         # Check if path exists, otherwise create it.
-        if not os.path.exists(f"{path}/{name}/{name}{config_name}"):
-            os.makedirs(f"{path}/{name}/{name}{config_name}")
+        if not os.path.exists(save_path):
+            os.makedirs(save_path)
 
         # Save the results to a file
-        with open(f"{path}/{name}/{name}{config_name}/data.json", "w") as f:
+        with open(os.path.join(save_path, "data.json"), "w") as f:
             json.dump(data, f)
 
     def __str__(self:Self) -> str:
@@ -295,8 +299,8 @@ class MIAResult:
         # Get the name for the attack configuration
         config_name = get_config_name(config)
 
-        self.id = f"{name}{config_name}".replace("/", "__")
-        save_path = f"{path}/{name}/{self.id}"
+        self.id = f"{safe_component(name, 'name')}{config_name}".replace("/", "__")
+        save_path = join_inside(path, name, self.id)
 
         # Data to be saved
         data = {
@@ -319,7 +323,7 @@ class MIAResult:
             os.makedirs(save_path)
 
         # Save the results to a file
-        with open(f"{save_path}/data.json", "w") as f:
+        with open(os.path.join(save_path, "data.json"), "w") as f:
             json.dump(data, f)
 
         # Create ROC plot for MIAResult
@@ -358,7 +362,7 @@ class MIAResult:
             ) -> None:
         """Method to create Signal Histogram."""
 
-        filename = f"{save_path}/{save_name}"
+        filename = os.path.join(save_path, save_name)
         values = np.array(signal_values).ravel()
         labels = np.array(true_labels).ravel()
 
@@ -410,7 +414,7 @@ class MIAResult:
         ) -> None:
         """Plot method for MIAResult."""
 
-        filename = f"{save_dir}/{save_name}"
+        filename = join_inside(save_dir or ".", safe_component(save_name, "plot name"))
 
         # Create plot for results
         reduced_labels = reduce_to_unique_labels(results)
@@ -477,6 +481,7 @@ class MIAResult:
         # Create plot for results grouped by name
         all_attack_names = MIAResult._get_all_attacknames(results)
         for name in all_attack_names:
+            safe_component(name, "result name")
             results_name_grouped = MIAResult._get_results_of_name(results, name)
             MIAResult.create_plot(results_name_grouped, save_dir, save_name=name, show_plot=show_plot)
             latex += MIAResult._latex(results_name_grouped, save_dir, save_name=name)
@@ -500,9 +505,9 @@ class MIAResult:
 
         # Input mia results image
         latex_content = f"""
-        \\subsection{{{" ".join(save_name.split("_"))}}}
+        \\subsection{{{tex_escape(" ".join(save_name.split("_")))}}}
         \\begin{{figure}}[ht]
-        \\includegraphics[width=0.8\\textwidth]{{{save_name}.png}}
+        \\includegraphics[width=0.8\\textwidth]{{{safe_figure_path(save_name + ".png")}}}
         \\end{{figure}}
         """
 
@@ -514,15 +519,16 @@ class MIAResult:
 
         # Convert config to latex table input
         def config_latex_style(config: str) -> str:
-            config = " \\\\ ".join(config.split("-")[1:])
-            config = "-".join(config.split("_"))
-            return f"""\\shortstack{{{config}}}"""
+            parts = [tex_escape("-".join(part.split("_"))) for part in config.split("-")[1:]]
+            # Join outside the f-string: a backslash inside a replacement field is a SyntaxError before Python 3.12.
+            stacked = " \\\\ ".join(parts)
+            return f"""\\shortstack{{{stacked}}}"""
 
         # Append all mia results to table
         for res in results:
             config = config_latex_style(get_config_name(res.config))
             latex_content += f"""
-            {"-".join(res.resultname.split("_"))} & {config} & {res.fixed_fpr_table["TPR@1.0%FPR"]} & {res.fixed_fpr_table["TPR@0.1%FPR"]} & {res.fixed_fpr_table["TPR@0.01%FPR"]} & {res.fixed_fpr_table["TPR@0.0%FPR"]} \\\\ \\hline """ # noqa: E501
+            {tex_escape("-".join(res.resultname.split("_")))} & {config} & {res.fixed_fpr_table["TPR@1.0%FPR"]} & {res.fixed_fpr_table["TPR@0.1%FPR"]} & {res.fixed_fpr_table["TPR@0.01%FPR"]} & {res.fixed_fpr_table["TPR@0.0%FPR"]} \\\\ \\hline """ # noqa: E501
         latex_content += """
         \\end{tabularx}
         }
@@ -597,8 +603,9 @@ class GIAResults:
         config_name = get_config_name(result_config)
         # prevent too long config name bad hack..
         config_name = config_name[:len(config_name)//2]
+        # The id is free text built from the config (not a path; escaped wherever it is rendered).
         self.id = f"{name}{config_name}"
-        path = f"{path}/gradient_inversion/{name}"
+        path = join_inside(path, "gradient_inversion", safe_component(name, "name"))
 
         if self.images:
              # Check if path exists, otherwise create it.
@@ -616,17 +623,24 @@ class GIAResults:
         }
 
         # Save the results to a file
-        with open(f"{path}/data.json", "w") as f:
+        with open(os.path.join(path, "data.json"), "w") as f:
             json.dump(data, f)
 
     @staticmethod
     def create_results(
             results: list,
-            save_dir: str = "./", # noqa: ARG004
+            save_dir: str = "./",
             save_name: str = "foo", # noqa: ARG004
         ) -> str:
-        """Result method for GIA."""
+        """Result method for GIA.
+
+        The images must be inside ``save_dir`` (the report directory pdflatex runs in); they are
+        referenced relative to it.
+        """
         latex = ""
+        def _figure(image: str) -> str:
+            return safe_figure_path(Path(os.path.relpath(image, save_dir)).as_posix())
+
         def _latex(
                 save_name: str,
                 original: str,
@@ -634,14 +648,14 @@ class GIAResults:
             ) -> str:
             """Latex method for GIAResults."""
             return f"""
-            \\subsection{{{" ".join(save_name.split("_"))}}}
+            \\subsection{{{tex_escape(" ".join(save_name.split("_")))}}}
             \\begin{{figure}}[ht]
-            \\includegraphics[width=0.6\\textwidth]{{{original}}}
+            \\includegraphics[width=0.6\\textwidth]{{{_figure(original)}}}
             \\caption{{Original}}
             \\end{{figure}}
 
             \\begin{{figure}}[ht]
-            \\includegraphics[width=0.6\\textwidth]{{{recreated}}}
+            \\includegraphics[width=0.6\\textwidth]{{{_figure(recreated)}}}
             \\caption{{Recreated}}
             \\end{{figure}}
             """
@@ -710,8 +724,8 @@ class MinvResult:
             None
 
         """
-        self.name = result_name
-        self.id = result_id
+        self.name = safe_component(result_name, "result_name")
+        self.id = safe_component(result_id, "result id")
 
     @classmethod
     def from_metrics(cls,
@@ -780,11 +794,11 @@ class MinvResult:
 
         """
 
-        save_path = f"{output_dir}/results/{self.id}"
+        save_path = join_inside(output_dir, "results", safe_component(self.id, "result id"))
         self._create_dir(save_path)
 
         # Create directory for saving data objects
-        data_obj_storage = f"{output_dir}/data_objects/"
+        data_obj_storage = join_inside(output_dir, "data_objects")
         self._create_dir(data_obj_storage)
 
         def json_fallback(obj: Any) -> Any:
@@ -796,11 +810,11 @@ class MinvResult:
             raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
         # Save the results to a file in data objects using attack hash
-        with open(f"{data_obj_storage}{self.result.id}.json", "w") as f:
+        with open(join_inside(data_obj_storage, f"{self.result.id}.json"), "w") as f:
             json.dump(self.result.model_dump(), f, default=json_fallback)
 
         # Store results for user output
-        with open(f"{save_path}/result.txt", "w") as f:
+        with open(os.path.join(save_path, "result.txt"), "w") as f:
             f.write(str(self.result.model_dump()))
 
 
@@ -843,14 +857,15 @@ class TEMPLATEResult:
 
         # Get the name for the attack configuration
         config_name = get_config_name(config)
-        self.id = f"{name}{config_name}"
+        self.id = f"{safe_component(name, 'name')}{config_name}"
+        save_path = join_inside(path, name, self.id)
 
         # Check if path exists, otherwise create it.
-        if not os.path.exists(f"{path}/{name}/{self.id}"):
-            os.makedirs(f"{path}/{name}/{self.id}")
+        if not os.path.exists(save_path):
+            os.makedirs(save_path)
 
         # Save the results to a file
-        with open(f"{path}/{name}/{self.id}/data.json", "w") as f:
+        with open(os.path.join(save_path, "data.json"), "w") as f:
             json.dump(data, f)
 
     @staticmethod

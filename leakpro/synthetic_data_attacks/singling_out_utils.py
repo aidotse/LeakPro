@@ -11,9 +11,11 @@ from itertools import repeat
 from pandas import DataFrame
 from pydantic import BaseModel
 
+from leakpro.reporting.latex import safe_figure_path, tex_escape
 from leakpro.synthetic_data_attacks.anonymeter.evaluators.singling_out_evaluator import SinglingOutEvaluator
 from leakpro.synthetic_data_attacks.utils import load_res_json_file, save_res_json_file
 from leakpro.utils.import_helper import Any, Callable, Dict, List, Optional, Self, Tuple, Union
+from leakpro.utils.names import join_inside, safe_component
 
 
 class SinglingOutResults(BaseModel):
@@ -36,7 +38,9 @@ class SinglingOutResults(BaseModel):
     def save(self:Self, path:str = "../leakpro_output/results/", name: str = "singling_out", config:dict = None) -> None: # noqa: ARG002
         """Save method for SinglingOutResults."""
         from leakpro.synthetic_data_attacks.plots import plot_singling_out  # noqa: PLC0415
-        id = f"{self.prefix}"+f"_{self.dataset}"
+        safe_component(name, "name")
+        safe_component(self.prefix, "prefix")
+        id = safe_component(f"{self.prefix}"+f"_{self.dataset}", "result id")
         # Data to be saved
         data = {
             "resulttype": self.__class__.__name__,
@@ -53,9 +57,10 @@ class SinglingOutResults(BaseModel):
         if not os.path.exists(path):
             os.makedirs("../../leakpro_output/results/")
         # Save the results to a file
-        if not os.path.exists(f"{path}/{name}/{id}"):
-            os.makedirs(f"{path}/{name}/{id}")
-        with open(f"{path}/{name}/{id}/data.json", "w") as f:
+        save_path = join_inside(path, name, id)
+        if not os.path.exists(save_path):
+            os.makedirs(save_path)
+        with open(os.path.join(save_path, "data.json"), "w") as f:
             json.dump(data, f)
         plot_singling_out(
             sin_out_res = SinglingOutResults(
@@ -66,7 +71,7 @@ class SinglingOutResults(BaseModel):
             ),
             show = False,
             save = True,
-            save_name = f"{path}/{name}/{id}/{self.prefix}",
+            save_name = os.path.join(save_path, self.prefix),
         )
 
     @staticmethod
@@ -114,13 +119,14 @@ class SinglingOutResults(BaseModel):
             ) -> str:
             """Latex method for SinglingOutResults."""
             return f"""
-            \\subsection{{{" ".join(save_name.split("_"))}}}"
-            \begin{{figure}}[ht]
-            \\includegraphics[width=0.8\textwidth]{{{save_name}}}
+            \\subsection{{{tex_escape(" ".join(save_name.split("_")))}}}
+            \\begin{{figure}}[ht]
+            \\includegraphics[width=0.8\\textwidth]{{{safe_figure_path(save_name)}}}
             \\caption{{Original}}
             \\end{{figure}}
             """
         for res in results:
+            safe_component(res.prefix, "prefix")
             res.plot(show=False, save=True, save_path=save_dir, save_name=res.prefix)
             latex += _latex(save_name=res.prefix)
         return latex
