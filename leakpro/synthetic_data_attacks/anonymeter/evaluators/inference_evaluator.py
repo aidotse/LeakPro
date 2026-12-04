@@ -127,6 +127,10 @@ class InferenceEvaluator(BaseModel):
         Confidence level for the error bound calculation.
     n_jobs : int, default is -2
         The number of jobs to run in parallel for finding nearest k neighbor.
+    seed : int, optional
+        Seed for the attack's sampling draws (target selection and naive
+        guesses). When None (default), draws come from the global numpy RNG,
+        preserving legacy unseeded behaviour.
     main_guesses: InferenceGuesses, optional
         InferenceGuesses object holding main attack guesses, secrets and count.
         Parameter will be set in evaluate method.
@@ -148,6 +152,7 @@ class InferenceEvaluator(BaseModel):
     n_attacks: int = 2_000
     confidence_level: float = 0.95
     n_jobs: int = -2
+    seed: Optional[int] = None
     #Following parameters are set in evaluate method
     main_guesses: Optional[InferenceGuesses] = None
     naive_guesses: Optional[InferenceGuesses] = None
@@ -176,21 +181,24 @@ class InferenceEvaluator(BaseModel):
         if self.regression is None:
             self.regression = pd.api.types.is_numeric_dtype(self.ori[self.secret])
 
-    def inference_attack(self: Self, *, naive: bool) -> InferenceGuesses:
+    def inference_attack(self: Self, *, naive: bool, rng: Optional[np.random.Generator] = None) -> InferenceGuesses:
         """Inference attack function.
 
         Function performs a main or naive attack (depending on naive flag), and
         returns a InferenceGuesses object withholding the guesses, secrets and successes (count) of the attack.
+
+        ``rng`` seeds the target/naive-guess sampling; None falls back to the
+        global numpy RNG (legacy behaviour).
         """
         #Set variables
         n_attacks = self.n_attacks
-        targets = self.ori.sample(n_attacks, replace=False)
+        targets = self.ori.sample(n_attacks, replace=False, random_state=rng)
         syn = self.syn
         aux_cols = self.aux_cols
         secret = self.secret
         #Generate guesses
         if naive:
-            guesses = syn.sample(n_attacks)[secret]
+            guesses = syn.sample(n_attacks, random_state=rng)[secret]
         else:
             guesses_idx = mixed_type_n_neighbors(
                 queries = targets[aux_cols],
@@ -207,9 +215,12 @@ class InferenceEvaluator(BaseModel):
 
     def evaluate(self: Self) -> EvaluationResults:
         """Run the inference attacks (main and naive) and set and return results."""
+        # One generator per evaluator, consumed in order: main and naive draws
+        # stay distinct from each other but reproduce exactly for a fixed seed.
+        rng = np.random.default_rng(self.seed) if self.seed is not None else None
         # Run main and naive attacks
-        self.main_guesses = self.inference_attack(naive=False)
-        self.naive_guesses = self.inference_attack(naive=True)
+        self.main_guesses = self.inference_attack(naive=False, rng=rng)
+        self.naive_guesses = self.inference_attack(naive=True, rng=rng)
         # Set results
         self.results = EvaluationResults(
             n_main_total = self.n_attacks,

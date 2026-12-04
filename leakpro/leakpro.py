@@ -66,7 +66,8 @@ modality_extensions = {"tabular": None,
                        "image":ImageAugmentor,
                        "text":None,
                        "graph":None,
-                       "timeseries":None}
+                       "timeseries":None,
+                       "ehr":None}
 
 class LeakPro:
     """Main class for LeakPro."""
@@ -113,8 +114,13 @@ class LeakPro:
             log_path = f"{configs.audit.output_dir}/{logger.name}.log"
             add_file_handler(logger, log_path)
 
-            # Initialize handler and attack scheduler.
-            self.handler = self.setup_handler(user_input_handler, configs, model_handler)
+            # Initialize handler and attack scheduler. Synthetic-data audits interrogate a dataset
+            # rather than a trained model; their handler needs no train/eval wiring, so that path
+            # is prepared separately.
+            if configs.audit.attack_type == "synthetic":
+                self.handler = self.setup_synthetic_handler(user_input_handler, configs)
+            else:
+                self.handler = self.setup_handler(user_input_handler, configs, model_handler)
             self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
             self._handlers_generation = _shared_handlers_generation(self.attack_scheduler)
 
@@ -169,6 +175,26 @@ class LeakPro:
             handler.modality_extension = modality_extension_instance(handler)
         else:
             handler.modality_extension = None
+        return handler
+
+    @staticmethod
+    def setup_synthetic_handler(user_input_handler: AbstractInputHandler, configs: dict) -> AbstractInputHandler:
+        """Prepare the dataset-only handler that a synthetic-data audit runs through.
+
+        Args:
+        ----
+            user_input_handler (AbstractInputHandler): Data handler providing the records.
+            configs (dict): The configuration object.
+
+        Returns:
+        -------
+            The handler with configs and modality extension attached.
+
+        """
+        handler = user_input_handler() if isinstance(user_input_handler, type) else user_input_handler
+        handler.configs = configs
+        extension_cls = modality_extensions[configs.audit.data_modality]
+        handler.modality_extension = extension_cls(handler) if extension_cls is not None else None
         return handler
 
     @staticmethod
@@ -253,6 +279,16 @@ class LeakPro:
                 )
             audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
             results = [entry["result_object"] for entry in audit_results]
+
+            # EHR results include an HTML/text report with baselines and controls.
+            from leakpro.attacks.ehr_attacks.ehr_result import write_engine_reports  # noqa: PLC0415
+
+            try:
+                paths = write_engine_reports(results, self.report_dir)
+                if paths:
+                    logger.info(f"EHR report written: {paths['html']}")
+            except Exception as e:  # noqa: BLE001 - keep framework reporting independent
+                logger.info(f"Could not write the EHR engine report: {e}")
 
             if create_pdf:
                 logger.info("Creating PDF report")
