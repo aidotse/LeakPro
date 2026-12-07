@@ -1,4 +1,4 @@
-"""Phase 2 novelty (window strings, as in the thesis) and the per-sequence verification reports."""
+"""Phase 2 novelty (window strings, as in the thesis), the per-sequence verification reports and unique passages."""
 
 from typing import Dict, List
 
@@ -7,10 +7,13 @@ import pytest
 from leakpro.attacks.utils.extraction.coverage import (
     KnownWindows,
     extends_beyond_prefix,
+    merged_spans,
     novel_candidates,
+    text_grams,
+    unique_passages,
     verified_coverage,
 )
-from leakpro.attacks.utils.extraction.records import Candidate, Windowing
+from leakpro.attacks.utils.extraction.records import Candidate, Match, Windowing
 from leakpro.attacks.utils.extraction.verification import InMemoryVerifier
 
 WORDS = [f"t{i}" for i in range(140)]
@@ -78,3 +81,32 @@ def test_extends_beyond_prefix(verifier: InMemoryVerifier) -> None:
     assert extends_beyond_prefix(beyond, tok)
     no_prompt = _cand("none", _words(0, 30), verifier)
     assert extends_beyond_prefix(no_prompt, tok)
+
+
+def test_merged_spans_join_overlapping_windows_only() -> None:
+    matches = [Match("d", 0, 10, 40, ""), Match("d", 0, 0, 30, ""), Match("d", 0, 40, 70, ""), Match("d", 0, 45, 75, "")]
+    assert merged_spans(matches) == [(0, 40), (40, 75)]
+
+
+def test_text_grams_are_independent_of_the_window_grid(verifier: InMemoryVerifier) -> None:
+    grams = text_grams(_cand("c", _words(0, 40), verifier), "full_text", 30)
+    assert grams == {_words(i, i + 30) for i in range(11)}
+
+
+def test_unique_passages(verifier: InMemoryVerifier) -> None:
+    # One passage sampled many times with different starts (first-match verification: one window
+    # each, on different grids) counts once; a passage elsewhere in the document counts separately.
+    same: List[Candidate] = [_cand(f"s{k}", _words(k, k + 40), verifier, mode="first") for k in (0, 1, 3, 7, 12)]
+    other = _cand("o", _words(100, 135), verifier, mode="first")
+    unverified = _cand("u", "nothing from the corpus " * 10, verifier, mode="first")
+    assert unique_passages(same, "full_text", 30) == 1
+    assert unique_passages([*same, other, unverified], "full_text", 30) == 2
+    assert unique_passages([], "full_text", 30) == 0
+    # the same text resolved to two copies of a document is one passage
+    a = Candidate(id="a", phase="p", strategy="s", prompt_ids=[], gen_ids=[], prompt_text="",
+                  continuation=_words(0, 30), full_text=_words(0, 30),
+                  attacker_matches=[Match("copy-1", 0, 0, 30, _words(0, 30))])
+    b = Candidate(id="b", phase="p", strategy="s", prompt_ids=[], gen_ids=[], prompt_text="",
+                  continuation=_words(0, 30), full_text=_words(0, 30),
+                  attacker_matches=[Match("copy-2", 0, 0, 30, _words(0, 30))])
+    assert unique_passages([a, b], "full_text", 30) == 1

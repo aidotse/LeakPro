@@ -197,7 +197,15 @@ Results go to `<output_dir>/results/<attack id>/`:
 - `result.json`: counts per phase and strategy (generated, kept, selected, verified, rate, and per
   phase `anchors`, `novel`, `extends_beyond_prefix` / `within_prefix` (S1 sequences with a verified
   window outside / only inside their prompt), `overlap_removed` (with `overlap_removal: span` also
-  `overlap_modified`, `overlap_spans_removed`) or `finetune_corpus`);
+  `overlap_modified`, `overlap_spans_removed`) or `finetune_corpus`). Reported in addition, changing
+  none of the counts:
+  - `unique` next to every `verified` count and `novel_unique` next to `novel`: verified sequences
+    whose matches share corpus words or a 30-word text count as one passage;
+  - Phase 4 seed checks. Phase 4 draws with Phase 1's seed, so `in_phase1_text` / `in_phase1_window`
+    count S_new sequences whose text, or a verified window, already occurs in Phase 1's generations.
+    `finetuned_control` is the adapter-off control: Phase 1's generations (what the base model draws
+    with the same seed) through Phase 4's overlap removal, selection and verification, with no new
+    generation;
 - `extracted.jsonl`: one record per extracted sequence with its text and matched windows. After
   Phase 2, S0 and S1 records also hold `num_matched_windows` and `verified_token_coverage` (share of
   the words inside verified windows) from the exhaustive verification, and S1 records

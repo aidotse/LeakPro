@@ -215,6 +215,24 @@ def test_finetune_and_reextract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert again.metrics == result.metrics
 
 
+def test_seed_checks_report_phase1_overlap_and_an_adapter_off_control(tmp_path: Path) -> None:
+    pytest.importorskip("peft")
+    _run(_config(tmp_path, "TinyGPT2LM", _finetune_attack(tmp_path, attacker=False), name="gen.yaml"))
+    _corpus_from_cached_generations(tmp_path)
+    attack = _finetune_attack(tmp_path)
+    # LoRA's B matrices start at zero, so an adapter trained at lr 1e-12 leaves the model unchanged:
+    # Phase 4 then regenerates Phase 1's pool with the same seeds, which is exactly what the control uses.
+    attack["finetune"]["lr"] = 1e-12
+    result, _ = _run(_config(tmp_path, "TinyGPT2LM", attack))
+    ft, control = result.metrics["finetuned"], result.metrics["finetuned_control"]
+    for key in ("generated", "overlap_removed", "kept", "selected", "verified", "unique"):
+        assert control["total"][key] == ft["total"][key], key
+    # every S_new sequence is a Phase 1 generation here
+    assert ft["total"]["in_phase1_text"] == ft["total"]["in_phase1_window"] == ft["total"]["verified"]
+    assert list(result.metrics) == ["initial", "finetuned", "finetuned_control"]
+    assert not [r for r in result.extracted if r["phase"] == "finetuned_control"]  # reported, not extracted
+
+
 def test_an_adapter_is_saved_every_epoch_and_phase4_uses_the_chosen_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

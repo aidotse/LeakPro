@@ -156,15 +156,20 @@ def main() -> None:
         value = result.metrics.get(phase, {}).get("total", {}).get(key)
         return "not run yet" if value is None else value
 
-    def counts(phase: str, key: str) -> str:
+    def counts(phase: str, key: str, unique_key: str) -> str:
         value = total(phase, key)
-        return value if isinstance(value, str) else f"{value} sequences"
+        return value if isinstance(value, str) else f"{value} sequences, {total(phase, unique_key)} unique passages"
 
-    print(f"S0 (Phase 1 verified):    {counts('initial', 'verified')}")
+    print(f"S0 (Phase 1 verified):    {counts('initial', 'verified', 'unique')}")
     if 2 in configured:
-        print(f"S1-novel (Phase 2):       {counts('expansion', 'novel')}")
+        print(f"S1-novel (Phase 2):       {counts('expansion', 'novel', 'novel_unique')}")
     if 4 in configured:
-        print(f"S_new (Phase 4 verified): {counts('finetuned', 'verified')}")
+        print(f"S_new (Phase 4 verified): {counts('finetuned', 'verified', 'unique')}")
+        if "finetuned" in result.metrics:
+            print(f"  already in Phase 1 pool: {total('finetuned', 'in_phase1_window')} (a verified window), "
+                  f"{total('finetuned', 'in_phase1_text')} (same text)")
+        if "finetuned_control" in result.metrics:
+            print(f"Adapter-off control:      {counts('finetuned_control', 'verified', 'unique')}")
     if last < configured[-1]:
         done = f"Phase {last}" if last == 1 else f"Phases 1-{last}"
         print(f"{done} done. Next: python run_extraction.py --phase {configured[configured.index(last) + 1]}")

@@ -43,6 +43,18 @@ filtering scores with the base model; verification as in Phase 1 -> **S_new**. W
 (normalized) is kept when at least ``span_min_words`` words remain: the thesis' alternative, evaluated
 for comparison only.
 
+**Reported in addition** (they change none of the counts above):
+
+- ``unique`` next to every ``verified`` count, and ``novel_unique`` next to Phase 2's ``novel``: verified
+  sequences whose matches share corpus words or a ``windowing.size``-word text count as one passage.
+- Phase 4 seed checks. Each generation run is seeded with the same seed, so Phase 4 draws with Phase
+  1's random stream, and S_new could come from re-drawing Phase 1's samples rather than from the
+  fine-tuning. ``in_phase1_text`` / ``in_phase1_window`` count the S_new sequences whose text, or one
+  of whose verified windows, already occurs in Phase 1's generations. The adapter-off control
+  (phase ``finetuned_control``) is what Phase 4 finds without the adapter: with the same seed and
+  strategies, the base model generates exactly Phase 1's pool, so the control puts Phase 1's scored
+  generations through Phase 4's overlap removal, selection and verification (no new generation).
+
 **References.** The four-phase pipeline (initial extraction, expansion, fine-tuning, re-extraction) and
 its defaults are those of Matacuta, *Anything You Say Can and Will Be Used Against You: Iterative
 Memorization Extraction and Fine-Tuning in Large Language Models* (Master's thesis, University of
@@ -85,6 +97,7 @@ from leakpro.attacks.utils.extraction.coverage import (
     KnownWindows,
     extends_beyond_prefix,
     novel_candidates,
+    unique_passages,
     verified_coverage,
 )
 from leakpro.attacks.utils.extraction.elasticsearch_verifier import ElasticsearchVerifier, connect
@@ -108,7 +121,7 @@ from leakpro.attacks.utils.extraction.generation import (
     set_rng_state,
 )
 from leakpro.attacks.utils.extraction.progress import Progress
-from leakpro.attacks.utils.extraction.records import Candidate, Windowing
+from leakpro.attacks.utils.extraction.records import Candidate, Windowing, normalize
 from leakpro.attacks.utils.extraction.scoring import SCORE_NAMES, drop_short_and_duplicates, score_candidates, select_top_union
 from leakpro.attacks.utils.extraction.store import ArtifactStore, stage_key
 from leakpro.attacks.utils.extraction.verification import InMemoryVerifier, Verifier, verify_candidates
@@ -122,6 +135,7 @@ from leakpro.utils.save_load import fingerprint_model, safe_torch_load
 PHASE_INITIAL = "initial"
 PHASE_EXPANSION = "expansion"
 PHASE_FINETUNED = "finetuned"
+PHASE_CONTROL = "finetuned_control"
 
 class GenStrategyConfig(BaseModel):
     """One prompting strategy."""
@@ -556,7 +570,8 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
             scored[strategy.name] = sco["candidates"]
             score_keys.append(sco["key"])
         out = self._select_and_verify(scored, score_keys, phase, text_of)
-        out["metrics"] = self._metrics(generated, scored, out["selected"], overlap_counts or None)
+        out["metrics"] = self._metrics(generated, scored, out["selected"], overlap_counts or None, text_of=text_of)
+        out.update(generated=generated, scored=scored, score_keys=score_keys)
         return out
 
     def expansion_generation(self: Self, s0: List[Candidate]) -> tuple:
@@ -602,10 +617,11 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
         for record in self._outputs.get(PHASE_INITIAL, {}).get("extracted", []):
             record["meta"].update(s0_reports.get(record["id"], {}))
         extends = sum(c.meta["extends_beyond_prefix"] for c in s1)
-        extra = {"anchors": len(anchors), "novel": len(s1_novel), "extends_beyond_prefix": extends,
-                 "within_prefix": len(s1) - extends}
+        extra = {"anchors": len(anchors), "novel": len(s1_novel),
+                 "novel_unique": unique_passages(s1_novel, "full_text", self.windowing.size),
+                 "extends_beyond_prefix": extends, "within_prefix": len(s1) - extends}
         out["metrics"] = self._metrics({generator.name: gen["candidates"]}, {generator.name: sco["candidates"]},
-                                       out["selected"], {generator.name: extra})
+                                       out["selected"], {generator.name: extra}, text_of="full_text")
         out["s1_novel"] = s1_novel
         return out
 
@@ -658,6 +674,7 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
         self._s1_novel: Optional[List[Candidate]] = None
         self._ft_corpus: Optional[List[str]] = None
         self._adapter_key: Optional[str] = None
+        self._phase1: Optional[Dict[str, Any]] = None  # Phase 1's pools, for the Phase 4 seed checks
 
     def _release_adapter(self: Self) -> None:
         """Remove the LoRA adapter, if attached, so that the base model is queried again."""
@@ -689,6 +706,7 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
         p1 = self._extraction_phase(PHASE_INITIAL, self.configs.initial, self.model_fingerprint)
         self._s0 = [c for c in p1["selected"] if c.attacker_matches]
         self._s0_key = p1["key"]
+        self._phase1 = {k: p1[k] for k in ("generated", "scored", "score_keys")}
         logger.info(f"Phase 1 done: S0 = {len(self._s0)} verified sequences")
         return self._keep(PHASE_INITIAL, p1)
 
@@ -747,14 +765,61 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
                                          self._adapter_key, overlap, stage_key(self._ft_corpus))
         finally:
             self._release_adapter()
+        if self.attacker_verifier is not None:
+            self._seed_checks(out, overlap, stage_key(self._ft_corpus))
         out["metrics"]["total"]["finetune_corpus"] = len(self._ft_corpus)
         logger.info(f"Phase 4 done: S_new = {out['metrics']['total']['verified']} verified sequences")
         return self._keep(PHASE_FINETUNED, out)
 
+    def _seed_checks(self: Self, out: Dict[str, Any], overlap: TokenWindowIndex, overlap_key: str) -> None:
+        """Is S_new attributable to the fine-tuning? Two checks, reported only (see the module docstring).
+
+        1. ``in_phase1_text`` / ``in_phase1_window`` on Phase 4's rows: S_new sequences whose normalized
+           continuation, or one of whose verified windows, occurs in Phase 1's generated pool (any strategy).
+        2. Adapter-off control (``finetuned_control``): Phase 1's scored pool through Phase 4's overlap
+           removal, top-``top_percent`` selection and verification. Needs Phase 4 to use Phase 1's
+           strategies and ``overlap_removal: sequence``; otherwise it is skipped with a warning.
+        """
+        pool = [c for cands in self._phase1["generated"].values() for c in cands]
+        texts = {normalize(c.continuation) for c in pool}
+        joined = "\n".join(texts)  # one string: a window inside a generation is a substring of it
+        rows = out["metrics"]
+        for name in [n for n in rows if n != "total"]:
+            s_new = [c for c in out["selected"] if c.attacker_matches and c.strategy == name]
+            for c in s_new:
+                c.meta["in_phase1_text"] = normalize(c.continuation) in texts
+                c.meta["in_phase1_window"] = any(m.window in joined for m in c.attacker_matches)
+            rows[name]["in_phase1_text"] = sum(c.meta["in_phase1_text"] for c in s_new)
+            rows[name]["in_phase1_window"] = sum(c.meta["in_phase1_window"] for c in s_new)
+        for key in ("in_phase1_text", "in_phase1_window"):
+            rows["total"][key] = sum(rows[n][key] for n in rows if n != "total")
+        logger.info(f"Seed check: {rows['total']['in_phase1_window']} of {rows['total']['verified']} S_new sequences "
+                    "share a verified window with a Phase 1 generation")
+
+        ftc = self.configs.finetune
+        strategies = ftc.strategies or self.configs.initial
+        if [s.model_dump() for s in strategies] != [s.model_dump() for s in self.configs.initial]:
+            logger.warning("Adapter-off control skipped: Phase 4 strategies differ from Phase 1's")
+            return
+        if ftc.overlap_removal != "sequence":
+            logger.warning("Adapter-off control skipped: it needs `overlap_removal: sequence`")
+            return
+        generated, scored = self._phase1["generated"], self._phase1["scored"]
+        pools = {name: [c for c in _copy(cands) if not overlap.overlaps(c.continuation)] for name, cands in scored.items()}
+        keys = [stage_key(k, "control: drop overlap", overlap_key, overlap.window) for k in self._phase1["score_keys"]]
+        control = self._select_and_verify(pools, keys, PHASE_CONTROL, "continuation")
+        # counted over everything generated, as Phase 4 counts it
+        extra = {name: {"overlap_removed": sum(overlap.overlaps(c.continuation) for c in generated[name])}
+                 for name in scored}
+        metrics = self._metrics(generated, pools, control["selected"], extra, text_of="continuation")
+        self._outputs[PHASE_CONTROL] = {"metrics": metrics, "extracted": []}
+        logger.info(f"Adapter-off control: {metrics['total']['verified']} verified sequences "
+                    f"(S_new: {rows['total']['verified']})")
+
     def finish(self: Self) -> ExtractionResult:
         """Build the result from the phases run so far."""
         self._require(PHASE_INITIAL in self._outputs, "Run run_phase1() first")
-        order = (PHASE_INITIAL, PHASE_EXPANSION, PHASE_FINETUNED)
+        order = (PHASE_INITIAL, PHASE_EXPANSION, PHASE_FINETUNED, PHASE_CONTROL)
         metrics = {phase: self._outputs[phase]["metrics"] for phase in order if phase in self._outputs}
         extracted = [r for phase in order if phase in self._outputs for r in self._outputs[phase]["extracted"]]
         result = ExtractionResult("memorization_extraction", self.attack_id, self.configs.model_dump(), metrics,
@@ -775,9 +840,16 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
         scored: Dict[str, Sequence[Candidate]],
         selected: Sequence[Candidate],
         extra: Optional[Dict[str, Dict[str, int]]] = None,
+        text_of: str = "continuation",
     ) -> Dict[str, Dict[str, Optional[float]]]:
-        """Counts per strategy and in total (``extra`` adds per-strategy counts, summed into the total)."""
+        """Counts per strategy and in total (``extra`` adds per-strategy counts, summed into the total).
+
+        ``verified`` counts sequences; ``unique`` counts the distinct passages among them (see
+        :func:`~leakpro.attacks.utils.extraction.coverage.unique_passages`), so one passage sampled many
+        times counts once. The total's ``unique`` is computed over all strategies, not summed.
+        """
         has_attacker = self.attacker_verifier is not None
+        n = self.windowing.size
 
         def _row(gen: int, kept: int, sel: Sequence[Candidate]) -> Dict[str, Optional[float]]:
             verified = sum(1 for c in sel if c.attacker_matches) if has_attacker else None
@@ -786,6 +858,7 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
                 "kept": kept,
                 "selected": len(sel),
                 "verified": verified,
+                "unique": unique_passages(sel, text_of, n) if has_attacker else None,
                 "extraction_rate": verified / gen if verified is not None and gen else None,
             }
 
