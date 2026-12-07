@@ -34,8 +34,16 @@ def setup_logger(name: str = "leakpro_log", level: int = logging.INFO) -> loggin
 
     return logger
 
+#: Marks the file handler ``add_file_handler`` attached, so a later call can replace it.
+_AUDIT_LOG_HANDLER = "_leakpro_audit_log"
+
+
 def add_file_handler(logger: logging.Logger, log_file_path: str) -> None:
-    """Adds a file handler to the logger for logging to a specified file.
+    """Log to ``log_file_path``, replacing the file handler an earlier call attached.
+
+    One audit runs at a time in a process, so only the current audit's log file receives log
+    lines: earlier audits' logs do not collect later audits' messages (with their dataset and
+    model paths), and their files are closed instead of staying open for the process's lifetime.
 
     Args:
     ----
@@ -44,12 +52,23 @@ def add_file_handler(logger: logging.Logger, log_file_path: str) -> None:
 
     """
     # Ensure the directory exists
-    os.makedirs(os.path.dirname(log_file_path), exist_ok=True)
+    os.makedirs(os.path.dirname(log_file_path) or ".", exist_ok=True)
+    path = os.path.abspath(log_file_path)
 
-    # Create the file handler
-    file_handler = logging.FileHandler(log_file_path)
+    kept = False
+    for handler in list(logger.handlers):
+        if not getattr(handler, _AUDIT_LOG_HANDLER, False):
+            continue
+        if not kept and handler.baseFilename == path:
+            kept = True
+            continue
+        logger.removeHandler(handler)
+        handler.close()
+    if kept:
+        return
 
-    # Add file handler to logger
+    file_handler = logging.FileHandler(path)
+    setattr(file_handler, _AUDIT_LOG_HANDLER, True)
     logger.addHandler(file_handler)
 
 logger = setup_logger(name="leakpro")

@@ -113,7 +113,7 @@ as the compatibility check) never inherit the token. The image sets `LEAKPRO_WEB
 | `LEAKPRO_WEBAPP_MAX_UPLOAD_MB` | `2048` | Per-file upload cap, enforced while the upload is received (`413`). |
 | `LEAKPRO_WEBAPP_MIN_FREE_GB` | `5` | Free disk space that uploads and server-side copies must leave on the jobs volume; otherwise `507`. A `TMPDIR` on another volume only needs room for the upload being received. |
 | `LEAKPRO_WEBAPP_JOB_TTL_DAYS` | `0` (off) | Delete jobs that have not changed for this many days. Checked at startup and then hourly; queued or running jobs are kept. Each deletion is logged. |
-| `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are currently capped to 1**, with a startup warning: concurrent audits in one Python process share LeakPro's shadow-model handlers, `sys.path`, `sys.modules` and GPU memory, and would give wrong results. The cap goes away once each audit runs in its own process. |
+| `LEAKPRO_WEBAPP_AUDIT_WORKERS` | `1` | Audits that may run at the same time. **Values above 1 are currently capped to 1**, with a startup warning: audits in one Python process share LeakPro's shadow-model handlers, `sys.path`, `sys.modules` and GPU memory, so LeakPro refuses a second concurrent audit (`RuntimeError`) and that job would fail. The cap goes away once each audit runs in its own process. |
 | `LEAKPRO_WEBAPP_MAX_QUEUED` | `8` | Trainings, and separately audits, that may wait for a worker. Further `/train` or `/start` calls get `429`. |
 
 ## Jobs, queues and cancelling

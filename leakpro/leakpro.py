@@ -36,6 +36,7 @@ _AUDIT_LOCK = threading.Lock()
 
 @contextmanager
 def _exclusive_audit() -> Iterator[None]:
+    """Hold ``_AUDIT_LOCK`` for the block; raise ``RuntimeError`` at once if another audit holds it."""
     if not _AUDIT_LOCK.acquire(blocking=False):
         raise RuntimeError(
             "Another LeakPro audit is already running in this process. Audits share process-wide state; "
@@ -111,8 +112,8 @@ class LeakPro:
         # handler is attached, so a refused audit does not leave a handler on the shared logger.
         with _exclusive_audit():
             # Set folder for logger
-            log_path = f"{configs.audit.output_dir}/{logger.name}.log"
-            add_file_handler(logger, log_path)
+            self._log_path = f"{configs.audit.output_dir}/{logger.name}.log"
+            add_file_handler(logger, self._log_path)
 
             # Initialize handler and attack scheduler. Synthetic-data audits interrogate a dataset
             # rather than a trained model; their handler needs no train/eval wiring, so that path
@@ -277,6 +278,8 @@ class LeakPro:
                     "model handlers this audit would use. Create the LeakPro object again right before "
                     "calling run_audit(), or run the audits in separate processes."
                 )
+            # A LeakPro object created after this one moved the log to its own file.
+            add_file_handler(logger, self._log_path)
             audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
             results = [entry["result_object"] for entry in audit_results]
 

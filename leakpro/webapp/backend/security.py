@@ -65,10 +65,10 @@ Configuration (all optional, read from the environment at import time):
     Audits that may run at the same time (integer >= 1). Default 1. Training
     always runs one model at a time, in its own worker, so it never blocks
     audits. **Values above 1 are currently capped to 1** (with a startup
-    warning) until each audit runs in its own process (F-20): concurrent
-    audits in one process share LeakPro's shadow-model handlers,
-    ``sys.path``/``sys.modules`` and GPU memory, and would silently produce
-    wrong results.
+    warning) until each audit runs in its own process (F-20): audits in one
+    process share LeakPro's shadow-model handlers, ``sys.path``/``sys.modules``
+    and GPU memory, so LeakPro refuses a second concurrent audit with
+    ``RuntimeError``.
 ``LEAKPRO_WEBAPP_MAX_QUEUED``
     Trainings, and separately audits, that may wait for a worker (integer
     >= 1). Default 8. Further ``/train`` or ``/start`` calls get 429. A

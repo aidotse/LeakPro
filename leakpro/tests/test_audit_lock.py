@@ -5,6 +5,8 @@
 """Audits in one process run one at a time; shadow model indices are checked per file (F-13)."""
 
 import inspect
+import os
+import logging
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from dotmap import DotMap
 from leakpro import LeakPro
 from leakpro.attacks.utils.shadow_model_handler import ShadowModelHandler
 from leakpro.leakpro import _shared_handlers_generation
+from leakpro.utils.logger import add_file_handler, logger
 from leakpro.tests.constants import STORAGE_PATH, get_audit_config
 from leakpro.tests.input_handler.tabular_input_handler import TabularInputHandler
 from leakpro.tests.input_handler.tabular_utils import setup_tabular_test
@@ -97,6 +100,52 @@ def test_audit_lock_released_after_a_failed_audit(config_path: str) -> None:
     with pytest.raises(ValueError, match="attack failed"):
         _leakpro(config_path, failing_run).run_audit()
     assert _leakpro(config_path).run_audit() == []
+
+
+def _audit_log_handlers(log: logging.Logger) -> list:
+    return [h for h in log.handlers if getattr(h, "_leakpro_audit_log", False)]
+
+
+def test_add_file_handler_replaces_the_previous_audit_log(tmp_path: Path) -> None:
+    log = logging.getLogger("leakpro-test-add-file-handler")
+    log.setLevel(logging.INFO)
+    try:
+        add_file_handler(log, str(tmp_path / "a" / "leakpro.log"))
+        first = _audit_log_handlers(log)[0]
+        add_file_handler(log, str(tmp_path / "b" / "leakpro.log"))
+        add_file_handler(log, str(tmp_path / "b" / "leakpro.log"))  # same file: kept, not reopened
+        (handler,) = _audit_log_handlers(log)
+        assert handler.baseFilename == str(tmp_path / "b" / "leakpro.log")
+        assert first.stream is None  # closed
+        log.info("second audit")
+        handler.flush()
+        assert "second audit" in (tmp_path / "b" / "leakpro.log").read_text()
+        assert "second audit" not in (tmp_path / "a" / "leakpro.log").read_text()
+    finally:
+        for handler in _audit_log_handlers(log):
+            log.removeHandler(handler)
+            handler.close()
+
+
+def test_each_audit_logs_to_its_own_file(config_path: str, tmp_path: Path) -> None:
+    with open(config_path) as f:
+        config = yaml.safe_load(f)
+    config["audit"]["output_dir"] = str(tmp_path / "second")
+    second_config = tmp_path / "second.yaml"
+    second_config.write_text(yaml.dump(config))
+
+    first = _leakpro(config_path)
+    first._handlers_generation = None  # as for an audit that does not use the shared handlers
+    second = _leakpro(str(second_config))
+    (handler,) = _audit_log_handlers(logger)
+    assert handler.baseFilename == str(tmp_path / "second" / "leakpro.log")
+
+    first.run_audit()
+    (handler,) = _audit_log_handlers(logger)
+    assert handler.baseFilename == os.path.abspath(first._log_path)
+    second.run_audit()
+    (handler,) = _audit_log_handlers(logger)
+    assert handler.baseFilename == str(tmp_path / "second" / "leakpro.log")
 
 
 def _bare_shadow_model_handler(storage_path: Path) -> object:
