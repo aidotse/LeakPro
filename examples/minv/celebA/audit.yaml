@@ -81,5 +81,5 @@ target:
   model_class: VGG16 
   # Data paths
   target_folder: "./target/"
-  data_path: "./data/celebA_private_data.pkl"
-  public_data_path: "./data/celebA_public_data.pkl"
+  data_path: "./data/celebA_private_data.npz"
+  public_data_path: "./data/celebA_public_data.npz"

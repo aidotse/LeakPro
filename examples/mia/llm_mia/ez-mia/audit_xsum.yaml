@@ -23,7 +23,7 @@ target:
   module_path: ../hf_wrapper.py
   model_class: HFCausalLMWrapper
   target_folder: ./target_xsum_full     # matches train_config_xsum.yaml's run.log_dir
-  data_path: ./data/xsum_gpt2_128.pkl
+  data_path: ./data/xsum_gpt2_128.npz
 
 shadow_model:
 

@@ -84,4 +84,4 @@ data:
   test_path: ./cosmopedia-khanacademy-subset/test.json
   text_field: text   # adjust to match your JSON's actual key (see json_dataset.load_json_texts)
   max_length: 512    # tokenizer.max_length
-  data_path: ./data/pythia_cosmopedia_khanacademy_512.pkl
+  data_path: ./data/pythia_cosmopedia_khanacademy_512.npz

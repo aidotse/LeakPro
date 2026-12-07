@@ -2,10 +2,9 @@
 # Copyright 2023-2026 Lindholmen Science Park AB
 # SPDX-License-Identifier: Apache-2.0
 #
-import pickle
-
-from torch import cuda, device, nn, no_grad, optim, save
+from torch import cuda, device, nn, no_grad, optim
 from tqdm import tqdm
+from leakpro import LeakPro
 from leakpro.schemas import EvalOutput, MIAMetaDataSchema
 from leakpro.utils.conversion import dataloader_to_config, loss_to_config, optimizer_to_config
 
@@ -85,8 +84,8 @@ def create_trained_model_and_metadata(model, train_loader, test_loader, epochs =
 
     # Move the model back to the CPU
     model.to("cpu")
-    with open("target/target_model.pkl", "wb") as f:
-        save(model.state_dict(), f)
+    # Save the weights as a state dict: target/target_model.pt (LeakPro loads it with weights_only=True)
+    LeakPro.save_target_model(model, "target")
 
     # Write init params
     init_params = {}
@@ -107,7 +106,7 @@ def create_trained_model_and_metadata(model, train_loader, test_loader, epochs =
             dataset="adult"
         )
 
-    with open("target/model_metadata.pkl", "wb") as f:
-        pickle.dump(meta_data, f)
+    # Save the metadata as JSON: target/model_metadata.json
+    LeakPro.save_mia_metadata(meta_data, "target")
 
     return train_accuracies, train_losses, test_accuracies, test_losses

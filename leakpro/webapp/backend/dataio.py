@@ -1,49 +1,64 @@
 """Safe dataset formats for the webapp.
 
-Pickled datasets execute arbitrary code when loaded — unavoidable for the
-legacy ``.pkl`` path, but a model or dataset fetched from a model zoo or a
-Kaggle page is exactly the kind of file a privacy-audit user wants to inspect
-*before* trusting. This module gives them formats that structurally cannot
-execute code:
+Every dataset the webapp accepts is in a format that structurally cannot execute code when loaded:
 
-- ``.npz`` (image / time-series / arrays): ``data`` + ``targets`` entries,
-  loaded with ``allow_pickle=False``.
-- ``.parquet`` / ``.csv`` / ``.json`` / ``.jsonl`` (tabular): column names
-  become ``feature_names``; the label column is auto-detected.
+- ``.npz`` (image / time-series / arrays): a LeakPro population (see :mod:`leakpro.utils.safe_io`) or a
+  plain ``data`` + ``targets`` archive, loaded with ``allow_pickle=False``.
+- ``.parquet`` / ``.csv`` / ``.json`` / ``.jsonl`` (tabular): column names become ``feature_names``;
+  the label column is auto-detected.
 - ``.npy``: a bare data array (labels default to zeros), ``allow_pickle=False``.
 
-Uploads in these formats are converted once, at the trust boundary, into an
-:class:`ArrayDataset` that the server pickles itself. Everything downstream —
-the training path, the audit worker, LeakPro core's ``_load_population`` —
-keeps consuming a pickle, but it is now a *server-generated* pickle of a known
-class; the user-supplied bytes are never unpickled by anyone.
+Pickled datasets (``.pkl``) are refused: see ``MIGRATING_FROM_PICKLE.md``.
+
+Uploads are converted once, at the trust boundary, into ``data_converted.npz``, a LeakPro population
+written with :func:`leakpro.utils.safe_io.save_population`. Everything downstream (the training path,
+the compatibility check, the audit worker, LeakPro core's ``_load_population``) reads that file with
+:func:`leakpro.utils.safe_io.load_population`, so no step ever unpickles anything.
 """
 
 from __future__ import annotations
 
+import os
+import secrets
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-import joblib
 import numpy as np
 import torch
 from fastapi import HTTPException
 
-from leakpro.input_handler.mia_handler import load_dataset_file
+from leakpro.utils.safe_io import (
+    DATA_KEYS,
+    MIGRATION_DOC,
+    TARGET_KEYS,
+    LegacyPickleFormatError,
+    is_legacy_pickle_path,
+    load_json,
+    load_population,
+    read_population_rows,
+    save_json,
+    save_population,
+)
 
+from .errors import client_error
 from .inspector import _guess_type
 from .models import DataMeta
 
 #: Formats that load without any code-execution risk.
 SAFE_DATA_SUFFIXES = {".npz", ".npy", ".parquet", ".csv", ".json", ".jsonl"}
 
-_DATA_KEYS = ("data", "x", "X", "features", "samples")
-_TARGET_KEYS = ("targets", "y", "Y", "labels", "label")
 _LABEL_COLUMNS = ("label", "target", "y", "class")
 
-#: Filename of the server-generated dataset pickle inside a job directory.
-CONVERTED_NAME = "data_converted.pkl"
+#: Filename of the server-generated population inside a job directory.
+CONVERTED_NAME = "data_converted.npz"
+#: Webapp-only facts about the converted upload (column names), kept next to it. They are not
+#: population params, so a user's ``UserDataset`` is rebuilt with exactly the params it saved.
+CONVERTED_META_SUFFIX = ".meta.json"
+
+
+def _meta_path(population_path: Path) -> Path:
+    return population_path.with_name(population_path.stem + CONVERTED_META_SUFFIX)
 
 
 class ArrayDataset(torch.utils.data.Dataset):
@@ -100,69 +115,52 @@ def infer_data_type(data: np.ndarray, feature_names: Optional[list] = None) -> s
     return _guess_type(item_shape)
 
 
-def load_dataset(path: Path) -> torch.utils.data.Dataset:
-    """Load a job's dataset file as a torch Dataset.
+def load_dataset(path: Path) -> ArrayDataset:
+    """Load a job's dataset file (a LeakPro population ``.npz``) as an :class:`ArrayDataset`.
 
-    Uses the same loader as LeakPro core (:func:`load_dataset_file`: joblib,
-    then a pickle that stubs classes it cannot import). A stubbed object (a
-    dataset whose class is not importable here) is rebuilt as an
-    :class:`ArrayDataset` from its ``data``/``targets``-style attributes, so the
-    training path gets normalised tensors from one place.
+    Uses the same loader as LeakPro core (:func:`leakpro.utils.safe_io.load_population`), so the
+    training path gets normalised tensors from one place and nothing is ever unpickled.
     """
-    obj = load_dataset_file(str(path))
-    if isinstance(obj, torch.utils.data.Dataset):
-        return obj
-    attrs = getattr(obj, "__dict__", {})
-    data = _pick(attrs, _DATA_KEYS)
-    if data is None:
-        raise ValueError(f"Cannot extract a data array from {type(obj).__name__}; "
-                         f"available attributes: {list(attrs)}")
-    targets = _pick(attrs, _TARGET_KEYS)
-    if targets is None:
-        targets = np.zeros(len(data), dtype=np.int64)
-    return ArrayDataset(data=data, targets=np.asarray(targets),
-                        feature_names=attrs.get("feature_names"))
+    population = load_population(path)
+    params = dict(population.params)
+    meta_path = _meta_path(Path(path))
+    if meta_path.exists():
+        params["feature_names"] = load_json(meta_path).get("feature_names")
+    return ArrayDataset(data=population.data, targets=population.targets, **params)
 
 
-def _pick(mapping: Any, keys: tuple) -> Optional[np.ndarray]:  # noqa: ANN401
-    for key in keys:
-        if key in mapping and mapping[key] is not None:
-            value = mapping[key]
-            return value.numpy() if hasattr(value, "numpy") else np.asarray(value)
-    return None
+def read_sample(path: Path, index: int) -> tuple[Any, Any, Optional[list]]:
+    """One raw sample ``(data_row, label, feature_names)`` of a job's dataset, without loading it all.
+
+    The row is memory-mapped out of the population (:func:`leakpro.utils.safe_io.read_population_rows`),
+    so the sample endpoints stay cheap however large the dataset is. Raises ``IndexError`` unless
+    ``0 <= index < n_samples``. ``feature_names`` comes from the same places as in :func:`load_dataset`.
+    """
+    data, target, params = read_population_rows(path, index)
+    feature_names = params.get("feature_names")
+    meta_path = _meta_path(Path(path))
+    if meta_path.exists():
+        feature_names = load_json(meta_path).get("feature_names")
+    return data, target, feature_names
 
 
-def _from_npz(path: Path) -> tuple[np.ndarray, np.ndarray, None]:
+def _from_npz(path: Path) -> tuple[Any, Any, dict]:
+    """Read an uploaded ``.npz`` (LeakPro population or plain data/targets) without pickle."""
     try:
-        with np.load(path, allow_pickle=False) as npz:
-            data = _pick(npz, _DATA_KEYS)
-            targets = _pick(npz, _TARGET_KEYS)
-            names = list(npz.files)
+        population = load_population(path)
     except (ValueError, zipfile.BadZipFile, OSError, EOFError) as e:
-        # ValueError: pickled/object arrays. BadZipFile/OSError/EOFError: a
-        # truncated or otherwise corrupt upload, not necessarily malicious —
-        # either way this boundary must reject with 400, never raise raw.
+        # ValueError: pickled/object arrays, missing or mismatched arrays, scalars.
+        # BadZipFile/OSError/EOFError: a truncated or otherwise corrupt upload, not necessarily
+        # malicious; either way this boundary must reject with 400, never raise raw.
         raise HTTPException(
             status_code=400,
-            detail="Could not read the .npz file (corrupt, or contains pickled objects).",
+            detail=(f"Could not read the .npz file: it must hold a data array ({', '.join(DATA_KEYS)}) and a "
+                    f"target array ({', '.join(TARGET_KEYS)}) of the same length, without pickled objects."),
         ) from e
-    if data is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"No data array found in .npz (looked for {_DATA_KEYS}; file has {names}).",
-        )
-    if targets is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"No target array found in .npz (looked for {_TARGET_KEYS}; file has {names}).",
-        )
-    if data.ndim == 0 or targets.ndim == 0:
-        raise HTTPException(status_code=400,
-                            detail="Expected arrays in the .npz, got a 0-dimensional scalar.")
-    if len(targets) != len(data):
-        raise HTTPException(status_code=400,
-                            detail=f"data has {len(data)} rows but targets has {len(targets)}.")
-    return data, targets, None
+    if any(not isinstance(a, (np.ndarray, torch.Tensor)) or a.dtype == object
+           for a in (population.data, population.targets)):
+        raise HTTPException(status_code=400, detail="Ragged (variable-length) datasets are not supported by the webapp.")
+    return population.data, population.targets, population.params
 
 
 def _from_npy(path: Path) -> tuple[np.ndarray, np.ndarray, None]:
@@ -193,7 +191,7 @@ def _from_table(path: Path) -> tuple[np.ndarray, np.ndarray, list]:
             df = pd.read_json(path, lines=(suffix == ".jsonl"))
     except Exception as e:  # noqa: BLE001 - pandas/pyarrow raise many types here
         raise HTTPException(status_code=400,
-                            detail=f"Could not parse {suffix} file: {e}") from e
+                            detail=client_error(e, f"Could not parse {suffix} file", path.parent)) from e
 
     if df.shape[1] == 0:
         raise HTTPException(status_code=400, detail="File has no columns.")
@@ -207,25 +205,32 @@ def _from_table(path: Path) -> tuple[np.ndarray, np.ndarray, list]:
     except (TypeError, ValueError) as e:
         raise HTTPException(
             status_code=400,
-            detail=f"Non-numeric feature columns; encode them first ({e}).",
+            detail=client_error(e, "Non-numeric feature columns; encode them first", path.parent),
         ) from e
     return data, targets, list(features.columns)
 
 
 def convert_upload(src: Path, out_dir: Path) -> Optional[tuple[Path, DataMeta]]:
-    """Convert a safe-format dataset into a server-generated pickle.
+    """Convert a safe-format dataset into the job's server-generated population ``.npz``.
 
-    Returns ``(path, meta)`` for a recognised safe format, ``None`` for
-    anything else (the caller falls back to the legacy loaders). Malformed
-    safe-format files raise ``HTTPException(400)`` — they are never handed to
-    a pickle-based fallback.
+    Returns ``(path, meta)`` for a recognised safe format and ``None`` for anything else. Pickle files
+    and malformed safe-format files raise ``HTTPException(400)``.
     """
+    if is_legacy_pickle_path(src):
+        raise HTTPException(
+            status_code=400,
+            detail=("Pickled datasets (.pkl) are not accepted: loading them runs code. Upload .npz, .npy, CSV, "
+                    f"JSON, JSONL or Parquet instead; see {MIGRATION_DOC} to convert a file you created."),
+        )
     suffix = src.suffix.lower()
     if suffix not in SAFE_DATA_SUFFIXES:
         return None
 
+    # params: the uploaded population's own UserDataset params (a LeakPro .npz), passed through unchanged.
+    params: dict = {}
     if suffix == ".npz":
-        data, targets, feature_names = _from_npz(src)
+        data, targets, params = _from_npz(src)
+        feature_names = params.get("feature_names")
     elif suffix == ".npy":
         data, targets, feature_names = _from_npy(src)
     else:
@@ -233,14 +238,29 @@ def convert_upload(src: Path, out_dir: Path) -> Optional[tuple[Path, DataMeta]]:
 
     dataset = ArrayDataset(data=data, targets=targets, feature_names=feature_names)
     dest = out_dir / CONVERTED_NAME
-    joblib.dump(dataset, dest)
+    # Written under temporary names and renamed into place, so a reader (the sample endpoints, a
+    # training starting) sees the old file or the new one, never one being rewritten.
+    token = secrets.token_hex(4)
+    tmp_population = out_dir / f".{dest.stem}.{token}.tmp.npz"
+    tmp_meta = out_dir / f".{dest.stem}.{token}.tmp.meta.json"
+    try:
+        save_population(tmp_population, data, targets, **params)
+        save_json({"feature_names": feature_names}, tmp_meta)
+        os.replace(tmp_population, dest)
+        os.replace(tmp_meta, _meta_path(dest))
+    except (TypeError, ValueError, LegacyPickleFormatError) as e:
+        raise HTTPException(status_code=400,
+                            detail=client_error(e, "Could not store the dataset", out_dir)) from e
+    finally:
+        tmp_population.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
 
     item_shape = list(data.shape[1:]) if data.ndim > 1 else [1]
     meta = DataMeta(
         data_type=dataset.data_type,
         shape=item_shape,
         n_samples=int(data.shape[0]),
-        n_classes=int(len(np.unique(targets))),
-        dtype=str(data.dtype),
+        n_classes=int(len(np.unique(np.asarray(targets)))),
+        dtype=str(np.asarray(data).dtype),  # "float32" whether data was loaded as an array or a tensor
     )
     return dest, meta

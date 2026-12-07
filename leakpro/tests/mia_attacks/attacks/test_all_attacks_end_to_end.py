@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import pickle
 import shutil
 import tempfile
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-import joblib
 import numpy as np
 import pytest
 import torch
@@ -23,6 +21,7 @@ from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
 from leakpro.reporting.mia_result import MIAResult
 from leakpro.schemas import EvalOutput, TrainingOutput
 from leakpro.utils.device import get_device, mark_step
+from leakpro.utils.safe_io import save_population_from_dataset
 
 N_SAMPLES = 72
 TRAIN_FRACTION = 0.45
@@ -83,7 +82,7 @@ class TinyCausalLMTargetModel(nn.Module):
 
     Returns the bare (B, L, vocab) logits tensor, which CausalLMModel duck-types like an HF
     output with ``.logits``. Constructor args are stored under their own names so
-    get_model_init_params can round-trip them through model_metadata.pkl.
+    get_model_init_params can round-trip them through model_metadata.json.
     """
 
     def __init__(self, vocab_size: int = TEXT_VOCAB, dim: int = 8) -> None:
@@ -503,8 +502,8 @@ def _create_target_artifacts(
     target_dir = run_dir / "target"
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    data_path = run_dir / f"{dataset_name}.pkl"
-    joblib.dump(population, data_path)
+    data_path = run_dir / f"{dataset_name}.npz"
+    save_population_from_dataset(data_path, population)
 
     train_result = TrainingOutput(model=target_model, metrics=EvalOutput(accuracy=0.5, loss=1.0))
     test_result = EvalOutput(accuracy=0.5, loss=1.0)
@@ -523,10 +522,8 @@ def _create_target_artifacts(
         dataset_name=dataset_name,
     )
 
-    with open(target_dir / "target_model.pkl", "wb") as model_file:
-        torch.save(target_model.state_dict(), model_file)
-    with open(target_dir / "model_metadata.pkl", "wb") as metadata_file:
-        pickle.dump(metadata, metadata_file)
+    LeakPro.save_target_model(target_model, target_dir)
+    LeakPro.save_mia_metadata(metadata, target_dir)
 
     return data_path, target_dir
 

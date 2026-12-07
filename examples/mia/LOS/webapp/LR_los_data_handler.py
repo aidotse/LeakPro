@@ -2,9 +2,10 @@
 LR_los_data_handler.py — UserDataset for LOS/MIMIC-III (Logistic Regression variant).
 
 Upload this file as dataset_handler.py in Step 1 of the LeakPro webapp.
-Pair it with data_LR.pkl (shape: 23944 × 7488, binary targets: LOS > 3 days).
+Pair it with data_LR.npz (shape: 23944 × 7488, binary targets: LOS > 3 days), a LeakPro population
+written with leakpro.utils.safe_io.save_population (see mimic_dataset_prep.ipynb).
 
-IMPORTANT: data_LR.pkl is already StandardScaler-normalized (mean≈0, std≈1).
+IMPORTANT: data_LR.npz is already StandardScaler-normalized (mean≈0, std≈1).
            This handler does NOT re-normalize — it passes data through as-is.
            Values outside [0, 1] are expected and correct.
 """

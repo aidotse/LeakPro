@@ -4,9 +4,9 @@
 #
 """Tests for the webapp's safe dataset formats (.npz / Parquet / CSV).
 
-Safe-format uploads must be converted into a server-generated dataset object
-without ever unpickling the uploaded bytes, and a safe-format file smuggling
-pickled objects must be rejected rather than falling back to a pickle load.
+Safe-format uploads must be converted into a server-generated population .npz
+without ever unpickling the uploaded bytes, a safe-format file smuggling
+pickled objects must be rejected, and pickled datasets are refused outright.
 """
 
 import tempfile
@@ -27,9 +27,7 @@ class TestConvertUpload:
 
     def test_npz_roundtrip(self: Self) -> None:
         """An .npz with data + targets becomes a loadable ArrayDataset."""
-        import joblib
-
-        from leakpro.webapp.backend.dataio import CONVERTED_NAME, convert_upload
+        from leakpro.webapp.backend.dataio import CONVERTED_NAME, convert_upload, load_dataset
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "up.npz"
@@ -44,7 +42,7 @@ class TestConvertUpload:
             assert meta.data_type == "image"
             assert meta.n_classes == 2
 
-            ds = joblib.load(path)
+            ds = load_dataset(path)
             assert len(ds) == 10
             x, y = ds[0]
             assert tuple(x.shape) == (3, 8, 8)
@@ -55,10 +53,9 @@ class TestConvertUpload:
 
     def test_parquet_keeps_feature_names(self: Self) -> None:
         """Tabular columns survive as feature_names; label column is detected."""
-        import joblib
         import pandas as pd
 
-        from leakpro.webapp.backend.dataio import convert_upload
+        from leakpro.webapp.backend.dataio import convert_upload, load_dataset
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "up.parquet"
@@ -66,7 +63,7 @@ class TestConvertUpload:
             path, meta = convert_upload(src, Path(tmp))
             assert meta.data_type == "tabular"
             assert meta.shape == [2]
-            ds = joblib.load(path)
+            ds = load_dataset(path)
             assert ds.feature_names == ["age", "bmi"]
 
     def test_npz_with_pickled_objects_rejected(self: Self) -> None:
@@ -135,14 +132,78 @@ class TestConvertUpload:
                     convert_upload(src, Path(tmp))
                 assert exc.value.status_code == 400, src.name
 
-    def test_unknown_format_falls_through(self: Self) -> None:
-        """Legacy formats return None so callers use the existing loaders."""
+    def test_unknown_format_returns_none(self: Self) -> None:
+        """Unrecognised formats return None; the endpoints turn that into a 400."""
+        from leakpro.webapp.backend.dataio import convert_upload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "up.txt"
+            src.write_bytes(b"x")
+            assert convert_upload(src, Path(tmp)) is None
+
+    def test_pickle_upload_is_refused(self: Self) -> None:
+        """A .pkl is refused with a 400 naming the migration guide, without being read."""
         from leakpro.webapp.backend.dataio import convert_upload
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "up.pkl"
             src.write_bytes(b"x")
-            assert convert_upload(src, Path(tmp)) is None
+            with pytest.raises(HTTPException) as exc:
+                convert_upload(src, Path(tmp))
+            assert exc.value.status_code == 400
+            assert "MIGRATING_FROM_PICKLE" in exc.value.detail
+
+    def test_leakpro_population_npz_keeps_params(self: Self) -> None:
+        """An uploaded LeakPro population .npz keeps its feature names."""
+        from leakpro.utils.safe_io import save_population
+        from leakpro.webapp.backend.dataio import convert_upload, load_dataset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pop.npz"
+            save_population(src, np.ones((4, 2), np.float32), np.array([0, 1, 0, 1]), feature_names=["a", "b"])
+            path, meta = convert_upload(src, Path(tmp))
+            assert meta.data_type == "tabular"
+            assert load_dataset(path).feature_names == ["a", "b"]
+
+    def test_tensor_population_dtype_is_reported_like_numpy(self: Self) -> None:
+        """A LeakPro .npz saved from tensors reports "float32", not "torch.float32"."""
+        import torch
+
+        from leakpro.utils.safe_io import save_population
+        from leakpro.webapp.backend.dataio import convert_upload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pop.npz"
+            save_population(src, torch.ones(4, 2), torch.tensor([0, 1, 0, 1]))
+            _, meta = convert_upload(src, Path(tmp))
+            assert meta.dtype == "float32"
+
+    def test_population_params_are_only_the_users_own(self: Self) -> None:
+        """The converted population carries no webapp-internal params.
+
+        LeakPro core rebuilds it as ``UserDataset(data, targets, **params)``, so a custom
+        dataset_handler.py UserDataset must get exactly the params the user saved (none for a
+        plain upload), while the webapp still knows the column names.
+        """
+        import pandas as pd
+        import torch
+
+        from leakpro.utils.safe_io import load_population, save_population
+        from leakpro.webapp.backend.dataio import convert_upload, load_dataset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "up.csv"
+            pd.DataFrame({"age": [1.0, 2.0], "bmi": [3.0, 4.0], "label": [0, 1]}).to_csv(src, index=False)
+            path, _ = convert_upload(src, Path(tmp))
+            assert load_population(path).params == {}
+            assert load_dataset(path).feature_names == ["age", "bmi"]
+
+            src = Path(tmp) / "pop.npz"
+            save_population(src, torch.rand(4, 3, 8, 8), torch.arange(4), mean=torch.tensor([0.5, 0.5, 0.5]))
+            path, _ = convert_upload(src, Path(tmp))
+            params = load_population(path).params
+            assert set(params) == {"mean"}
+            assert load_dataset(path).feature_names is None  # previous upload's columns do not leak
 
 
 class TestScalingDecidedPerDataset:
@@ -169,15 +230,13 @@ class TestScalingDecidedPerDataset:
 
     def test_upload_metadata_and_dataset_agree_on_data_type(self: Self) -> None:
         """convert_upload's DataMeta.data_type is the dataset's own decision, not a second one."""
-        import joblib
-
-        from leakpro.webapp.backend.dataio import convert_upload
+        from leakpro.webapp.backend.dataio import convert_upload, load_dataset
 
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "up.npz"
             np.savez(src, data=np.zeros((4, 24, 5), dtype=np.int64), targets=np.arange(4) % 2)
             path, meta = convert_upload(src, Path(tmp))
-            assert meta.data_type == joblib.load(path).data_type == "time_series"
+            assert meta.data_type == load_dataset(path).data_type == "time_series"
 
     def test_tabular_rows_are_never_rescaled(self: Self) -> None:
         """A row whose max exceeds 1 must not be divided by 255 (the #474 review finding)."""
@@ -231,71 +290,40 @@ class TestScalingDecidedPerDataset:
 
 
 class TestLoadDataset:
-    """One loader for every webapp path: joblib files, plain pickles, stubbed classes."""
+    """One loader for every webapp path: the job's population .npz, read without pickle."""
 
-    def test_joblib_written_dataset_loads(self: Self) -> None:
-        """The converter writes with joblib; the training path must read it (#473)."""
-        import joblib
-
+    def test_converted_population_loads(self: Self) -> None:
+        """The converter writes a population .npz; the training path reads it (#473)."""
+        from leakpro.utils.safe_io import save_population
         from leakpro.webapp.backend.dataio import ArrayDataset, load_dataset
 
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "d.pkl"
-            joblib.dump(ArrayDataset(np.zeros((3, 4), np.float32), np.arange(3)), path)
+            path = Path(tmp) / "data_converted.npz"
+            save_population(path, np.zeros((3, 4), np.float32), np.arange(3), feature_names=None, data_type="tabular")
             ds = load_dataset(path)
             assert isinstance(ds, ArrayDataset)
             assert len(ds) == 3
+            assert ds.data_type == "tabular"
 
-    def test_plain_pickle_dataset_loads(self: Self) -> None:
-        """A dataset written with plain pickle still loads."""
-        import pickle
-
-        from leakpro.webapp.backend.dataio import ArrayDataset, load_dataset
-
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "d.pkl"
-            with open(path, "wb") as f:
-                pickle.dump(ArrayDataset(np.zeros((3, 4), np.float32), np.arange(3)), f)
-            assert len(load_dataset(path)) == 3
-
-    def test_unimportable_class_is_rebuilt_from_its_arrays(self: Self) -> None:
-        """A legacy pickle whose class no longer exists becomes an ArrayDataset."""
-        import importlib
-        import pickle
-        import sys
-
-        from leakpro.webapp.backend.dataio import ArrayDataset, load_dataset
-
-        with tempfile.TemporaryDirectory() as tmp:
-            # Pickle an instance of a class from a throwaway module, then make that
-            # module unimportable before loading, as with an old handler file.
-            (Path(tmp) / "old_handler_mod.py").write_text(
-                "import numpy as np\nclass OldDataset:\n    def __init__(self):\n"
-                "        self.x = np.ones((4, 2), dtype=np.float32)\n"
-                "        self.y = np.array([0, 1, 0, 1])\n")
-            sys.path.insert(0, tmp)
-            try:
-                mod = importlib.import_module("old_handler_mod")
-                path = Path(tmp) / "legacy.pkl"
-                with open(path, "wb") as f:
-                    pickle.dump(mod.OldDataset(), f)
-            finally:
-                sys.path.remove(tmp)
-                sys.modules.pop("old_handler_mod", None)
-            ds = load_dataset(path)
-            assert isinstance(ds, ArrayDataset)
-            assert len(ds) == 4
-            assert int(ds.targets[1]) == 1
-            assert np.allclose(ds[0][0].numpy(), [1.0, 1.0])
-
-    def test_unreadable_file_reports_both_loader_errors(self: Self) -> None:
-        """When every loader fails, the message names the joblib error, not just 'invalid load key'."""
+    def test_legacy_pickle_is_refused(self: Self) -> None:
+        """A job still pointing at an old .pkl gets the migration error, not an unpickle."""
+        from leakpro.utils.safe_io import LegacyPickleFormatError
         from leakpro.webapp.backend.dataio import load_dataset
 
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "garbage.pkl"
-            path.write_bytes(b"\x02not a pickle at all")
-            with pytest.raises(RuntimeError, match="joblib failed"):
+            path = Path(tmp) / "data_converted.pkl"
+            path.write_bytes(b"\x80\x04not read")
+            with pytest.raises(LegacyPickleFormatError, match="MIGRATING_FROM_PICKLE"):
+                load_dataset(path)
+
+    def test_unreadable_file_reports_the_cause(self: Self) -> None:
+        """A corrupt population raises a clear error."""
+        from leakpro.webapp.backend.dataio import load_dataset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "garbage.npz"
+            path.write_bytes(b"\x02not an npz at all")
+            with pytest.raises(ValueError, match="without pickle"):
                 load_dataset(path)
 
 
@@ -341,12 +369,9 @@ class TestUploadEndpoint:
         assert len(sample.json()["features"]) == 4
 
     def test_npz_upload_trains(self: Self) -> None:
-        """Regression for #473: /train must read the joblib-written converted upload.
-
-        The training path used plain pickle and failed with "invalid load key".
-        """
+        """Regression for #473: /train must read the converted upload and write JSON metadata."""
         import io
-        import queue
+        import time
 
         from leakpro.webapp.backend import main as backend_main
 
@@ -371,27 +396,28 @@ class TestUploadEndpoint:
                                 "f_train": 0.5, "f_test": 0.5, "dpsgd": False})
         assert res.status_code == 200, res.text
 
-        log_q = backend_main._log_queues[job_id]
-        lines = []
-        while True:
-            try:
-                line = log_q.get(timeout=120)
-            except queue.Empty:
+        job_log = backend_main._job_logs[job_id]
+        lines, cursor = [], res.json()["log_seq"]
+        deadline = time.monotonic() + 120
+        while not (lines and lines[-1].startswith("__TRAIN_DONE__")):
+            if time.monotonic() > deadline:
                 pytest.fail("training did not finish; log so far:\n" + "\n".join(lines))
-            lines.append(line)
-            if line == "__TRAIN_DONE__":
-                break
+            job_log.wait(cursor, timeout=1)
+            new, cursor, _ = job_log.read(cursor)
+            lines += new
+        assert lines[-1] == "__TRAIN_DONE__m1|ready", "\n".join(lines)
         failed = [ln for ln in lines if ln.startswith("[train] FAILED")]
         assert not failed, "\n".join(lines)
 
         model = next(m for m in backend_main._jobs[job_id]["models"] if m["name"] == "m1")
         assert model["status"] == "ready", "\n".join(lines)
-        assert (Path(model["target_folder"]) / "model_metadata.pkl").exists()
+        assert (Path(model["target_folder"]) / "model_metadata.json").exists()
+        assert (Path(model["target_folder"]) / "target_model.pt").exists()
 
     def test_check_reads_converted_upload(self: Self) -> None:
         """The compatibility check must produce sample outputs from a converted upload.
 
-        Before #473 the checker's plain-pickle read failed and silently dropped them.
+        Before #473 the checker could not read the converted upload and silently dropped them.
         """
         from leakpro.webapp.backend.checker import run_check
         from leakpro.webapp.backend.dataio import convert_upload
@@ -438,7 +464,7 @@ class TestUploadEndpoint:
         job_id = client.post("/jobs", headers=auth).json()["job_id"]
 
         def _boom(*_a: object, **_k: object) -> None:
-            raise RuntimeError("unforeseen converter failure")
+            raise RuntimeError("unforeseen converter failure in /srv/leakpro/internal/convert.py")
 
         original = backend_main.convert_upload
         backend_main.convert_upload = _boom
@@ -449,7 +475,10 @@ class TestUploadEndpoint:
         finally:
             backend_main.convert_upload = original
         assert res.status_code == 400, res.text
-        assert "unforeseen" not in res.text  # safe_detail hides internals
+        # client_error keeps the message for the operator but never a server path.
+        detail = res.json()["detail"]
+        assert "RuntimeError: unforeseen converter failure in <server path>" in detail
+        assert "/srv/leakpro" not in detail and "error id" in detail
 
     def test_hostile_npz_upload_rejected(self: Self) -> None:
         """A pickled-object .npz is rejected with 400 at upload time."""

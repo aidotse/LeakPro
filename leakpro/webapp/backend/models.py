@@ -16,6 +16,7 @@ from leakpro.risk.schemas import UseCaseProfile
 
 class JobStatus(str, Enum):
     pending = "pending"
+    queued = "queued"      # submitted, waiting for an audit worker; can still be cancelled
     running = "running"
     done = "done"
     failed = "failed"

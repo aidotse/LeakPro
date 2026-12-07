@@ -5,77 +5,30 @@
 """Parent class for user inputs."""
 
 import inspect
-import pickle
+import sys
 import types
+from pathlib import Path
+from typing import Callable, Optional
 
-import joblib
 import numpy as np
 import torch
-from pydantic import BaseModel
 from torch import nn, optim
 from torch.utils.data import DataLoader
 
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
-from leakpro.input_handler.user_imports import load_model_blueprint
+from leakpro.input_handler.user_imports import load_model_module
 from leakpro.schemas import DataLoaderConfig, LossConfig, MIAMetaDataSchema, OptimizerConfig
 from leakpro.utils.import_helper import Any, Self, Tuple
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import check_legacy_sibling, load_json, load_population, load_state_dict, reject_legacy_pickle
 
-
-class _DatasetStub:
-    """Placeholder for dataset classes that cannot be resolved during unpickling."""
-
-    def __len__(self) -> int:
-        d = object.__getattribute__(self, "__dict__")
-        for k in ("data", "x", "X", "targets", "y", "Y"):
-            if k in d:
-                return len(d[k])
-        return 0
-
-    def __getitem__(self, idx: int) -> tuple:
-        d = object.__getattribute__(self, "__dict__")
-        data = d.get("data", d.get("x", d.get("X")))
-        targets = d.get("targets", d.get("y", d.get("Y")))
-        return (data[idx] if data is not None else None,
-                targets[idx] if targets is not None else None)
-
-
-class _SafeUnpickler(pickle.Unpickler):
-    """Unpickler that stubs unknown classes instead of raising ImportError."""
-
-    def find_class(self, module: str, name: str) -> type:
-        try:
-            return super().find_class(module, name)
-        except (ImportError, AttributeError):
-            return type(name, (_DatasetStub,), {"__qualname__": name})
-
-
-def load_dataset_file(path: str) -> Any:  # noqa: ANN401 - arbitrary user dataset object
-    """Load a dataset object from disk: joblib first, then a pickle that stubs missing classes.
-
-    joblib is tried first because it reads both plain pickles and joblib's own
-    format (which embeds NumPy arrays and is not plain-pickle readable). If both
-    loaders fail, the joblib error is chained so the real cause is visible instead
-    of the fallback's generic "invalid load key".
-    """
-    with open(path, "rb") as file:
-        try:
-            return joblib.load(file)
-        except Exception as joblib_error:
-            file.seek(0)
-            try:
-                obj = _SafeUnpickler(file).load()
-            except Exception as pickle_error:
-                raise RuntimeError(
-                    f"Could not load dataset file '{path}': joblib failed with {joblib_error!r}; "
-                    f"pickle fallback failed with {pickle_error!r}"
-                ) from joblib_error
-            logger.info("Loaded dataset via safe unpickler (missing module stub)")
-            return obj
+#: Files LeakPro reads from ``target.target_folder``.
+TARGET_MODEL_FILE = "target_model.pt"
+TARGET_METADATA_FILE = "model_metadata.json"
 
 
 def _fix_bn_inplace(model: torch.nn.Module) -> None:
-    """Replace BatchNorm layers with GroupNorm in-place (no clone/pickle needed)."""
+    """Replace BatchNorm layers with GroupNorm in-place (no deepcopy-based clone needed)."""
     for name, module in list(model.named_children()):
         if isinstance(module, (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d)):
             num_groups = min(32, module.num_features)
@@ -92,15 +45,17 @@ class MIAHandler:
     def __init__(self:Self, configs: dict, user_input_handler:AbstractInputHandler,
                  training_handler:AbstractInputHandler = None) -> None:
         self.configs = configs
+        # training_handler provides train() and eval(); falls back to user_input_handler
+        _training = training_handler if training_handler is not None else user_input_handler
+        # UserDataset always comes from the data handler (user_input_handler). It is needed before the
+        # population is loaded, because the population is rebuilt with it.
+        self.UserDataset = user_input_handler.UserDataset
         self._load_model_class()
         self._load_target_metadata()
         self._load_trained_target_model()
         self._load_population()
         self._load_criterion()
-        self._load_dataloader_params()
-
-        # training_handler provides train() and eval(); falls back to user_input_handler
-        _training = training_handler if training_handler is not None else user_input_handler
+        self._load_dataloader_params(user_input_handler, _training)
 
         # Attach methods defined in AbstractInputHandler from the training handler
         for name, _ in inspect.getmembers(AbstractInputHandler, predicate=inspect.isfunction):
@@ -110,77 +65,82 @@ class MIAHandler:
                     attr = types.MethodType(attr, self)
                 setattr(self, name, attr)
 
-        # UserDataset always comes from the data handler (user_input_handler)
-        self.UserDataset = user_input_handler.UserDataset
-
     def _load_population(self:Self) -> None:
-        """Default implementation of the population loading."""
+        """Load the population ``.npz`` and rebuild it with the data handler's ``UserDataset``.
+
+        The file holds only arrays and JSON (see :mod:`leakpro.utils.safe_io`), so loading it cannot run
+        code. Old pickled populations (``.pkl``) are refused with a pointer to the migration instructions.
+        """
+        data_path = self.configs.target.data_path
+        reject_legacy_pickle(data_path, expected="a LeakPro population .npz (see leakpro.utils.safe_io.save_population)")
         try:
-            self.population = load_dataset_file(self.configs.target.data_path)
+            population = load_population(data_path)
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"Could not find the population dataset at {data_path}") from e
+        # Check the stored params against the constructor first, so that a TypeError raised inside the
+        # user's own UserDataset.__init__ is not misreported as a params mismatch.
+        try:
+            signature = inspect.signature(self.UserDataset)
+        except (TypeError, ValueError):  # no introspectable signature: let the constructor decide
+            signature = None
+        if signature is not None:
             try:
-                self.population_size = len(self.population)
+                signature.bind(population.data, population.targets, **population.params)
             except TypeError as e:
                 raise TypeError(
-                    f"The population file at '{self.configs.target.data_path}' is not compatible with the "
-                    f"current dataset handler. This usually means the .pkl was created with an older or "
-                    f"different handler class. Please regenerate the population file using your current "
-                    f"dataset_handler.py and re-upload it. Original error: {e}"
+                    f"Could not rebuild the population from '{data_path}' with {self.UserDataset.__qualname__}: "
+                    f"the stored params {sorted(population.params)} do not match its constructor. Re-save the "
+                    f"population with save_population(path, data, targets, **params) using the params your "
+                    f"UserDataset takes. Original error: {e}"
                 ) from e
-            if not self._is_indexable(self.population):
-                raise ValueError("Population dataset is not indexable.")
-            logger.info(f"Loaded population dataset from {self.configs.target.data_path}")
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the population dataset at {self.configs.target.data_path}") from e
+        self.population = self.UserDataset(population.data, population.targets, **population.params)
+        self.population_size = len(self.population)
+        if not self._is_indexable(self.population):
+            raise ValueError("Population dataset is not indexable.")
+        logger.info(f"Loaded population dataset from {data_path}")
 
     def _load_model_class(self:Self) -> None:
         """Get the model class blueprint from the target module."""
-        self.target_model_blueprint = load_model_blueprint(self.configs.target.module_path, self.configs.target.model_class)
+        self.target_module, self.target_model_blueprint = load_model_module(self.configs.target.module_path,
+                                                                            self.configs.target.model_class)
 
     def _load_target_metadata(self:Self) -> None:
-        """Get the target model metadata from the trained model metadata file."""
-        target_model_metadata_path = self.configs.target.target_folder
-        if target_model_metadata_path is None:
+        """Get the target model metadata from ``model_metadata.json``."""
+        target_folder = self.configs.target.target_folder
+        if target_folder is None:
             raise ValueError("Trained model metadata path not found in configs.")
+        self.target_model_metadata_path = str(Path(target_folder) / TARGET_METADATA_FILE)
+        check_legacy_sibling(self.target_model_metadata_path, "model_metadata.pkl")
         try:
-            self.target_model_metadata_path = f"{target_model_metadata_path}/model_metadata.pkl"
-            with open(self.target_model_metadata_path, "rb") as f:
-                target_model_metadata = joblib.load(f)
-
-                # check if the metadata is a schema or a dict, initate a schema
-                if not isinstance(target_model_metadata, BaseModel):
-                    self.target_model_metadata = MIAMetaDataSchema(**target_model_metadata.dict())
-                else:
-                    self.target_model_metadata = target_model_metadata
-
-                self.train_indices = self.target_model_metadata.train_indices
-                self.test_indices = self.target_model_metadata.test_indices
-
-            logger.info(f"Loaded target model metadata from {self.target_model_metadata_path}")
+            self.target_model_metadata = load_json(self.target_model_metadata_path, MIAMetaDataSchema)
         except FileNotFoundError as e:
             raise FileNotFoundError(f"Could not find the target model metadata at {self.target_model_metadata_path}") from e
+        self.train_indices = self.target_model_metadata.train_indices
+        self.test_indices = self.target_model_metadata.test_indices
+        logger.info(f"Loaded target model metadata from {self.target_model_metadata_path}")
 
     def _load_trained_target_model(self:Self) -> None:
-        """Get the trained target model."""
+        """Get the trained target model from ``target_model.pt`` (a state dict, loaded with ``weights_only=True``)."""
         model_path = self.configs.target.target_folder
         if model_path is None:
             raise ValueError("Trained model path not found in configs.")
-        self.model_path = f"{model_path}/target_model.pkl"
+        self.model_path = str(Path(model_path) / TARGET_MODEL_FILE)
+        check_legacy_sibling(self.model_path, "target_model.pkl")
         init_params = self.target_model_metadata.init_params
         try:
-            with open(self.model_path, "rb") as f:
-                state_dict = torch.load(f)
-            self.target_model = self.target_model_blueprint(**init_params)
-            try:
-                self.target_model.load_state_dict(state_dict)
-            except RuntimeError:
-                # State dict may come from a DP-SGD run where BatchNorm was replaced by GroupNorm.
-                # Use in-place BN→GN replacement to avoid pickle-based clone in ModuleValidator.fix().
-                _fix_bn_inplace(self.target_model)
-                self.target_model.load_state_dict(state_dict)
-                logger.info("Applied BN→GN fix to match DP-SGD state dict")
-            logger.info(f"Loaded target model from {model_path}")
+            state_dict = load_state_dict(self.model_path)
         except FileNotFoundError as e:
-            raise FileNotFoundError(f"Could not find the trained target model at {model_path}") from e
+            raise FileNotFoundError(f"Could not find the trained target model at {self.model_path}") from e
+        self.target_model = self.target_model_blueprint(**init_params)
+        try:
+            self.target_model.load_state_dict(state_dict)
+        except RuntimeError:
+            # State dict may come from a DP-SGD run where BatchNorm was replaced by GroupNorm.
+            # Use in-place BN→GN replacement to avoid the deepcopy-based clone in ModuleValidator.fix().
+            _fix_bn_inplace(self.target_model)
+            self.target_model.load_state_dict(state_dict)
+            logger.info("Applied BN→GN fix to match DP-SGD state dict")
+        logger.info(f"Loaded target model from {model_path}")
 
     def _load_criterion(self:Self) -> None:
         """Get the criterion for the target model."""
@@ -204,11 +164,101 @@ class MIAHandler:
 
         self._criterion = loss_cls(**criterion_config.params)  # Instantiate the loss function
 
-    def _load_dataloader_params(self:Self) -> None:
+    def _load_dataloader_params(self:Self, *handlers: Any) -> None:
         dataloader_config = self.target_model_metadata.data_loader
         if not isinstance(dataloader_config, DataLoaderConfig):
             raise ValueError("Dataloader is not a valid schema.")
         self.dataloader_config = dataloader_config
+        # An unresolvable custom collate is reported now but only raised when LeakPro builds a DataLoader
+        # from the metadata: attacks that bring their own loaders (e.g. the LLM attacks) never need it.
+        self._collate_error = None
+        try:
+            self.collate_fn = self._resolve_collate_fn(dataloader_config.collate_fn, handlers)
+        except ValueError as e:
+            self.collate_fn, self._collate_error = None, str(e)
+            logger.warning(self._collate_error)
+
+    @staticmethod
+    def _handler_collate_fn(handler: Any, owner: Any) -> Optional[Callable]:  # noqa: ANN401
+        """Return ``handler.collate_fn`` if defined, binding a plain method to ``owner`` like other handler methods."""
+        if handler is None:
+            return None
+        static = inspect.getattr_static(handler, "collate_fn", None)
+        if static is None:
+            return None
+        if isinstance(static, staticmethod):
+            return static.__func__
+        if isinstance(handler, type) and inspect.isfunction(static):
+            return types.MethodType(static, owner)
+        fn = handler.collate_fn
+        return fn if callable(fn) else None
+
+    def _resolve_collate_fn(self:Self, reference: Optional[str], handlers: tuple) -> Optional[Callable]:
+        """Find the collate function for DataLoaders rebuilt from the metadata.
+
+        1. A ``collate_fn`` defined on the input handler (or model handler) always wins.
+        2. Otherwise, if the target was trained with a custom collate function (``reference`` is its
+           ``'module:qualname'``), the function is looked up by qualname in the user's own, already
+           imported modules: the handlers', the UserDataset's and the target model's. Metadata never
+           causes an import, so a metadata file cannot point LeakPro at arbitrary code. A callable
+           object (``'module:Class()'``) was built with arguments and is never looked up by name.
+        3. If it cannot be found, raise: falling back to ``default_collate`` would fail later, or
+           silently batch the data differently from training.
+        """
+        for handler in handlers:
+            fn = self._handler_collate_fn(handler, self)
+            if fn is not None:
+                logger.info("Using collate_fn from the input handler for DataLoaders built by LeakPro.")
+                return fn
+        if reference is None:
+            return None
+
+        qualname = reference.rpartition(":")[2]
+        owners = [h if isinstance(h, type) else type(h) for h in handlers if h is not None] + [self.UserDataset]
+        modules = [sys.modules.get(getattr(o, "__module__", ""), None) for o in owners]
+        modules.append(getattr(self, "target_module", None))
+        is_instance = qualname.endswith("()")
+        # Lambdas and nested functions cannot be found by name, and neither can a configured callable object.
+        if "<" not in qualname and not is_instance:
+            for module in dict.fromkeys(m for m in modules if m is not None):
+                obj, parent = module, None
+                for part in qualname.split("."):
+                    parent, obj = obj, getattr(obj, part, None)
+                    if obj is None or isinstance(obj, types.ModuleType):
+                        obj = None  # never walk from the user's module into modules it imports (os.system)
+                        break
+                # A function looked up on a class is only usable without an instance if it is a staticmethod;
+                # a bound method (dataset.collate) recorded by name resolves to the unbound function, which
+                # would receive the batch as ``self``.
+                if isinstance(parent, type) and obj is not None and not isinstance(
+                        inspect.getattr_static(parent, qualname.rsplit(".", 1)[-1], None), staticmethod):
+                    obj = None
+                # Only a plain Python function under its own name, defined in the user's module itself: not a
+                # builtin, not an alias, not a function the module merely imports (from subprocess import run),
+                # and not a class (a callable-instance collate is recorded under its class name, and calling
+                # the class would construct a new object rather than collate a batch).
+                if (inspect.isfunction(obj) and obj.__qualname__ == qualname
+                        and getattr(obj, "__module__", None) == module.__name__):
+                    logger.info(f"Using collate_fn '{qualname}' from {module.__name__} (recorded as '{reference}').")
+                    return obj
+
+        raise ValueError(self._collate_not_found_message(reference))
+
+    @staticmethod
+    def _collate_not_found_message(reference: str) -> str:
+        """Explain how to supply a collate that could not be resolved, matching how it was recorded."""
+        qualname = reference.rpartition(":")[2]
+        if qualname.endswith("()"):  # a configured callable object: building the class again from a batch breaks
+            cls_name = qualname[:-2]
+            advice = (f"it was a configured {cls_name} object, so give your input handler one built the same way, "
+                      f"e.g. `collate_fn = {cls_name}(<the arguments used in training>)`, or a method "
+                      "`def collate_fn(self, batch)` (self is LeakPro's handler, so self.population is available)")
+        else:
+            name = qualname if "<" not in qualname else "my_collate"
+            advice = (f"give your input handler a collate_fn, e.g. `collate_fn = staticmethod({name})`, or define "
+                      "the function under that name in your handler, dataset or model module")
+        return (f"The target model was trained with a custom DataLoader collate_fn ('{reference}'), but LeakPro "
+                f"cannot find it: {advice}. LeakPro does not import code named in metadata files.")
 
     #------------------------------------------------
     # Methods related to population dataset
@@ -282,10 +332,16 @@ class MIAHandler:
                        batch_size:int=None,
                        shuffle:bool=None) -> DataLoader:
         """Default implementation of the dataloader."""
+        if getattr(self, "_collate_error", None):
+            # Never fall back to default_collate for a target trained with a custom one: it either fails
+            # later with an opaque error or batches the data differently from training.
+            raise ValueError(self._collate_error)
         dataset = self.get_dataset(dataset_indices, params)
 
-        # Get default parameters from stored config (includes batch size, collate_fn, shuffle etc.)
+        # Get default parameters from stored config (batch size, shuffle, workers etc.)
         dataloader_params = self.dataloader_config.params.copy()
+        if getattr(self, "collate_fn", None) is not None:
+            dataloader_params["collate_fn"] = self.collate_fn
 
         if batch_size is not None:
             dataloader_params["batch_size"] = batch_size

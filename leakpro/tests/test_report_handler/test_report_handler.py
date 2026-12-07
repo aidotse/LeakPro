@@ -46,7 +46,7 @@ class TestReportHandler:
         assert self.report_handler is not None
         assert self.report_handler.report_dir == self.temp_dir.name
 
-        types = ["MIAResult", "GIAResults", "SinglingOutResults", "InferenceResults", "LinkabilityResults"]
+        types = ["MIAResult", "GIAResults", "SinglingOutResults", "InferenceResults", "LinkabilityResults", "EHRResult"]
         
         # check that pdf_results include all types and is empty
         for key in self.report_handler.pdf_results:

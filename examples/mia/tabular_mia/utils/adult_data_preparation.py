@@ -3,25 +3,28 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import os
-import pickle
 import urllib.request
 
-import joblib
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
-from torch import float32, tensor
+from torch import Tensor, as_tensor, float32, tensor
 from torch.utils.data import DataLoader, Dataset, Subset
+
+from leakpro.utils.safe_io import load_population, save_population
+
+POPULATION_FILE = "adult_data.npz"
 
 
 class AdultDataset(Dataset):
     def __init__(self, x:tensor, y:tensor, dec_to_onehot:dict, one_hot_encoded:bool=True):
-        self.x = x
-        self.y = y
+        self.x = x if isinstance(x, Tensor) else as_tensor(x, dtype=float32)
+        self.y = y if isinstance(y, Tensor) else as_tensor(y, dtype=float32)
 
         # create dictionary to map between indices in categorical representation and one-hot encoded representation
         # For example: cols 1,2 continuous and col 3 categorical with 3 categories will be mapped to {1:1,2:2,3:[3,4,5]}
-        self.dec_to_onehot = dec_to_onehot
+        # The population file stores it as JSON, whose keys are strings, so convert the keys back to int here.
+        self.dec_to_onehot = {int(k): [int(c) for c in v] for k, v in dec_to_onehot.items()}
         self.one_hot_encoded = one_hot_encoded
 
     @property
@@ -67,9 +70,11 @@ def download_adult_dataset(data_dir):
 def preprocess_adult_dataset(path):
     """Get the dataset, download it if necessary, and store it."""
 
-    if os.path.exists(os.path.join(path, "adult_data.pkl")):
-        with open(os.path.join(path, "adult_data.pkl"), "rb") as f:
-            dataset = joblib.load(f)
+    population_path = os.path.join(path, POPULATION_FILE)
+    if os.path.exists(population_path):
+        # Load the stored population (two arrays plus the dataset's params) and rebuild the dataset from it.
+        population = load_population(population_path)
+        dataset = AdultDataset(population.data, population.targets, **population.params)
     else:
         column_names = [
             "age", "workclass", "fnlwgt", "education", "education-num",
@@ -89,8 +94,9 @@ def preprocess_adult_dataset(path):
         x, y = df_clean.iloc[:, :-1], df_clean.iloc[:, -1]
 
         # Categorical and numerical columns
-        categorical_features = [col for col in x.columns if x[col].dtype == "object"]
-        numerical_features = [col for col in x.columns if x[col].dtype in ["int64", "float64"]]
+        # (pandas >= 3 reads text columns as a string dtype rather than "object", so test for numeric instead)
+        numerical_features = [col for col in x.columns if pd.api.types.is_numeric_dtype(x[col])]
+        categorical_features = [col for col in x.columns if col not in numerical_features]
 
         # Scaling numerical features
         scaler = StandardScaler()
@@ -109,24 +115,27 @@ def preprocess_adult_dataset(path):
         y = pd.Series(LabelEncoder().fit_transform(y))
 
         # Add numerical features to the dictionary
+        # Keys are strings and values plain lists of ints, because the population stores this dict as JSON.
         dec_to_onehot_mapping = {}
         for i, feature in enumerate(numerical_features):
-            dec_to_onehot_mapping[i] = [x_final.columns.get_loc(feature)]  # Mapping to column index
+            dec_to_onehot_mapping[str(i)] = [int(x_final.columns.get_loc(feature))]  # Mapping to column index
 
         # Add one-hot encoded features to the dictionary
         for i, categorical_feature in enumerate(categorical_features):
             j = i + len(numerical_features)
             one_hot_columns = [col for col in one_hot_feature_names if col.startswith(categorical_feature)]
-            dec_to_onehot_mapping[j] = [x_final.columns.get_loc(col) for col in one_hot_columns]
+            dec_to_onehot_mapping[str(j)] = [int(x_final.columns.get_loc(col)) for col in one_hot_columns]
 
         #--------------------
         # Create tensor dataset to be stored
         x_tensor = tensor(x_final.values, dtype=float32)
         y_tensor = tensor(y.values, dtype=float32)
         dataset = AdultDataset(x_tensor, y_tensor, dec_to_onehot_mapping, one_hot_encoded=True)
-        with open(f"{path}/adult_data.pkl", "wb") as file:
-            pickle.dump(dataset, file)
-            print(f"Save data to {path}.pkl")
+
+        # Save the population for LeakPro: two arrays plus the dataset's constructor params.
+        save_population(population_path, data=x_tensor, targets=y_tensor,
+                        dec_to_onehot=dec_to_onehot_mapping, one_hot_encoded=True)
+        print(f"Saved data to {population_path}")
 
     return dataset
 

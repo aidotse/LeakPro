@@ -5,7 +5,6 @@
 """Utility functions for fitting and loading TS2Vec representation models."""
 
 import os
-import pickle
 import re
 from functools import partial
 from typing import Callable
@@ -18,6 +17,7 @@ from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
 from leakpro.signals import functional
 from leakpro.utils.device import get_device
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import load_json, load_state_dict, save_json, save_state_dict
 
 
 def bind_ts2vec_encoder(
@@ -94,23 +94,22 @@ def get_ts2vec_model(
 
     # Get saved ts2vec files
     files = os.listdir(ts2vec_dir)
-    model_files = [f for f in files if re.match(r"representation_model_(\d+)", f)]
+    model_files = [f for f in files if re.match(r"^representation_model_(\d+)\.pt$", f)]
 
     # Check if representation model is available
     for model_file in model_files:
 
         # Get model metadata
-        model_number = re.match(r"representation_model_(\d+)", model_file).group(1)
-        metadata_file = f"metadata_{model_number}.pkl"
+        model_number = re.match(r"^representation_model_(\d+)\.pt$", model_file).group(1)
+        metadata_file = f"metadata_{model_number}.json"
         if metadata_file in files:
-            metadata_path = os.path.join(ts2vec_dir, metadata_file)
-            with open(metadata_path, "rb") as f:
-                metadata = pickle.load(f)  # noqa: S301
+            metadata = load_json(os.path.join(ts2vec_dir, metadata_file))
 
             # Compare representation indices and load model if match
             if np.array_equal(np.sort(metadata["representation_indices"]), np.sort(shadow_population_indices)):
                 model_path = os.path.join(ts2vec_dir, model_file)
-                ts2vec_model.load(model_path)
+                # Not ts2vec_model.load(): upstream calls torch.load without weights_only=True.
+                ts2vec_model.net.load_state_dict(load_state_dict(model_path, map_location=ts2vec_model.device))
                 model_loaded = True
                 logger.info("Loaded TS2Vec representation model")
 
@@ -127,15 +126,13 @@ def get_ts2vec_model(
 
         # Save representation model
         model_number = len(model_files)
-        ts2vec_model.save(os.path.join(ts2vec_dir, f"representation_model_{model_number}.pkl"))
+        save_state_dict(ts2vec_model.net.state_dict(), os.path.join(ts2vec_dir, f"representation_model_{model_number}.pt"))
 
         # Save metadata
         metadata = {
             "representation_indices": shadow_population_indices
         }
-        metadata_path = os.path.join(ts2vec_dir, f"metadata_{model_number}.pkl")
-        with open(metadata_path, "wb") as f:
-            pickle.dump(metadata, f)
+        save_json(metadata, os.path.join(ts2vec_dir, f"metadata_{model_number}.json"))
         logger.info(f"Representation model and metadata saved to {ts2vec_dir}")
 
     return ts2vec_model

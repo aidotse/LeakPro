@@ -7,8 +7,8 @@
 For auditing a model you *already* fine-tuned (e.g. a WBC-paper-style config with
 ``load_from_base_dir`` and ``json_train_path``/``json_test_path``), instead of
 ``prepare_target.py``'s fine-tune-it-yourself flow. Produces exactly the same three artifacts
-``prepare_target.py`` does -- ``target_model.pkl``, ``model_metadata.pkl`` under ``--out-dir``, and
-the population pickle at ``--data-path`` -- so ``run_audit.py``/``audit.yaml`` need no changes.
+``prepare_target.py`` does -- ``target_model.pt``, ``model_metadata.json`` under ``--out-dir``, and
+the population ``.npz`` at ``--data-path`` -- so ``run_audit.py``/``audit.yaml`` need no changes.
 
     cd wbc  # this script lives one level up; run it from inside the experiment folder
     python ../import_external_target.py \\
@@ -17,7 +17,7 @@ the population pickle at ``--data-path`` -- so ``run_audit.py``/``audit.yaml`` n
         --json-train weights/pythia-2.8b-.../train_subset.json \\
         --json-test weights/pythia-2.8b-.../test_subset.json \\
         --out-dir ./target_pythia_external \\
-        --data-path ./data/pythia_external_512.pkl \\
+        --data-path ./data/pythia_external_512.npz \\
         --max-length 512 --dtype bfloat16
 
 ``--target-model`` must be a directory ``AutoModelForCausalLM.from_pretrained`` can load directly
@@ -32,11 +32,8 @@ files were available while writing this).
 """
 
 import argparse
-import pickle
 from pathlib import Path
 
-import joblib
-import torch
 from torch import nn, optim
 from torch.utils.data import DataLoader
 
@@ -47,6 +44,7 @@ from llm_model_handler import LLMModelHandler
 
 from leakpro import LeakPro
 from leakpro.signals.token_evidence import CausalLMCollate
+from leakpro.utils.safe_io import save_population
 
 
 def main() -> None:  # noqa: PLR0915
@@ -56,8 +54,8 @@ def main() -> None:  # noqa: PLR0915
     ap.add_argument("--json-train", required=True, help="Path to the member-sequences JSON file")
     ap.add_argument("--json-test", required=True, help="Path to the non-member-sequences JSON file")
     ap.add_argument("--text-field", default="text", help="Key holding the text, if the JSON holds objects not strings")
-    ap.add_argument("--out-dir", required=True, help="Where to write target_model.pkl / model_metadata.pkl")
-    ap.add_argument("--data-path", required=True, help="Where to write the population pickle")
+    ap.add_argument("--out-dir", required=True, help="Where to write target_model.pt / model_metadata.json")
+    ap.add_argument("--data-path", required=True, help="Where to write the population .npz")
     ap.add_argument("--max-length", type=int, default=512)
     ap.add_argument("--dtype", default="bfloat16", choices=["float32", "bfloat16", "float16"])
     ap.add_argument("--batch-size", type=int, default=1, help="Only used for the held-out eval pass below")
@@ -82,7 +80,9 @@ def main() -> None:  # noqa: PLR0915
 
     data_path = Path(args.data_path)
     data_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(population, data_path)
+    # Save the population for LeakPro: token ids as data and targets (labels == input ids) plus the
+    # UserDataset's constructor param. The ragged ids are stored flat with offsets, no pickle.
+    save_population(data_path, data=ids, targets=ids, pad_token_id=pad_token_id)
     print(f"saved population to {data_path} ({len(population)} sequences: "
           f"{len(train_indices)} members, {len(test_indices)} non-members)")
 
@@ -109,8 +109,7 @@ def main() -> None:  # noqa: PLR0915
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model.to("cpu")
-    with open(out_dir / "target_model.pkl", "wb") as f:
-        torch.save({k: v.cpu() for k, v in model.state_dict().items()}, f)
+    LeakPro.save_target_model(model, out_dir)  # <out_dir>/target_model.pt (state dict)
 
     from leakpro.schemas import TrainingOutput
 
@@ -122,8 +121,7 @@ def main() -> None:  # noqa: PLR0915
                    # not trained here -- 1 is a schema-satisfying placeholder, not a real epoch count.
         train_indices=train_indices, test_indices=test_indices, dataset_name="external-json-import",
     )
-    with open(out_dir / "model_metadata.pkl", "wb") as f:
-        pickle.dump(metadata, f)
+    LeakPro.save_mia_metadata(metadata, out_dir)  # <out_dir>/model_metadata.json
     print(f"wrote target to {out_dir}")
 
 

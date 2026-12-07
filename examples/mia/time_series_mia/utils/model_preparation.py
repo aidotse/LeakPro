@@ -5,11 +5,11 @@
 import copy
 import os
 import torch
-import pickle
 import numpy as np
 
 from tqdm import tqdm
-from torch import nn, optim, no_grad, save
+from torch import nn, optim, no_grad
+from leakpro import LeakPro
 from leakpro.schemas import MIAMetaDataSchema, OptimizerConfig, LossConfig, DataLoaderConfig, EvalOutput
 from leakpro.utils.device import get_device, mark_step
 
@@ -135,8 +135,8 @@ def create_trained_model_and_metadata(model, train_loader, test_loader, epochs, 
     model.to("cpu")
     if not os.path.exists("target"):
         os.makedirs("target")
-    with open("target/target_model.pkl", "wb") as f:
-        save(model.state_dict(), f)
+    # Save the weights as a state dict: target/target_model.pt (LeakPro loads it with weights_only=True)
+    LeakPro.save_target_model(model, "target")
     
     # Write init params
     init_params = {}
@@ -171,7 +171,7 @@ def create_trained_model_and_metadata(model, train_loader, test_loader, epochs, 
         dataset=dataset_name,
     )
     
-    with open("target/model_metadata.pkl", "wb") as f:
-        pickle.dump(meta_data, f)
+    # Save the metadata as JSON: target/model_metadata.json
+    LeakPro.save_mia_metadata(meta_data, "target")
     
     return train_losses, test_losses

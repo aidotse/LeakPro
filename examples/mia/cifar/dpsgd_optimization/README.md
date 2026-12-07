@@ -38,7 +38,7 @@ epsilon, because PRV and RDP epsilons for the same noise are not comparable.
 
 ## Prerequisites
 
-The run reads `examples/mia/cifar/data/cifar10.pkl`, which is **not in the
+The run reads `examples/mia/cifar/data/cifar10.npz`, which is **not in the
 repository** (it is `.gitignore`d). Generate it with the CIFAR example notebook
 (`examples/mia/cifar/cifar_main.ipynb`, the data-preparation cells) before the
 first run.
@@ -83,9 +83,9 @@ Everything lands in `output_dir` (default `leakpro_output/dpsgd_optimization`):
 | File | What it is |
 |---|---|
 | `study.db` | the Optuna study (SQLite); rerunning the same command **resumes** it |
-| `population.pkl` | the normalized CIFAR subset used as the audit population |
+| `population.npz` | the normalized CIFAR subset used as the audit population (written with `save_population`) |
 | `resolved_config.json` | the exact settings the run used (read by `validate_frontier.py`) |
-| `trials/config_<hash>/` | per-configuration target, `dpsgd_dic.pkl`, audit config, RMIA outputs |
+| `trials/config_<hash>/` | per-configuration target (`target_model.pt`, `model_metadata.json`), `dpsgd_config.json`, audit config, RMIA outputs |
 | `frontier.png` | scatter of every configuration with the Pareto front highlighted |
 
 Resume is exact: rerun the same command and finished trials are read from

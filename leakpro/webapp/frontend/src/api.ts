@@ -26,23 +26,40 @@ export function clearToken(): void {
  * header on a WebSocket, so the backend takes the token as a query parameter
  * on this one route. Every caller must go through here so an auth change
  * cannot miss a call site again.
+ *
+ * Every socket gets every line of the job's log. `since` (the `log_seq` returned by /train or
+ * /start) starts the stream at that run, so lines of earlier runs (e.g. an old __TRAIN_DONE__)
+ * are not replayed; without it the whole buffered history comes first.
+ *
+ * `kind`: an "audit" socket gets __STATUS__ lines and is closed by the server once the job is done
+ * or failed. A "train" socket follows the log only (training never changes the job status), so it
+ * stays open, even on a job whose audit already finished, until the caller closes it.
  */
-export function logsSocketUrl(jobId: string): string {
+export function logsSocketUrl(jobId: string, since?: number | null, kind: "audit" | "train" = "audit"): string {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${location.host}/jobs/${jobId}/logs?token=${encodeURIComponent(getToken())}`;
+  const from = since != null ? `&since=${since}` : "";
+  return `${scheme}://${location.host}/jobs/${jobId}/logs?token=${encodeURIComponent(getToken())}${from}&kind=${kind}`;
 }
 
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
   return { Authorization: `Bearer ${getToken()}`, ...(extra ?? {}) };
 }
 
+/** A failed request: `message` is the response body (see errorDetail), `status` the HTTP status. */
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function handle<T>(res: Response): Promise<T> {
   if (res.status === 401) {
     // Stale or wrong token — drop it so the next call re-prompts.
     clearToken();
-    throw new Error("Unauthorized: check the API token printed in the backend log.");
+    throw new ApiError(401, "Unauthorized: check the API token printed in the backend log.");
   }
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new ApiError(res.status, await res.text());
   return res.json();
 }
 
@@ -75,7 +92,13 @@ async function upload<T>(path: string, file: File, extra?: Record<string, string
 export const api = {
   createJob: () => post<{ job_id: string; status: string; created_at: string }>("/jobs"),
   listJobs: () => get<JobListItem[]>("/jobs"),
-  getStatus: (id: string) => get<{ job_id: string; status: string; error?: string }>(`/jobs/${id}/status`),
+  // Deletes the job and all its files on the server (409 while an audit or training is queued/running).
+  deleteJob: (id: string) =>
+    fetch(`${BASE}/jobs/${id}`, { method: "DELETE", headers: authHeaders() }).then((r) => handle<{ ok: boolean }>(r)),
+  // log_seq: where the job's log stands now (a `since` for logsSocketUrl).
+  getStatus: (id: string) =>
+    get<{ job_id: string; status: string; error?: string; queue_position?: number | null; log_seq: number }>(
+      `/jobs/${id}/status`),
 
   // Step 1
   uploadData: (id: string, file: File) => upload<DataMeta>(`/jobs/${id}/upload/data`, file),
@@ -117,14 +140,20 @@ export const api = {
       method: "DELETE",
       headers: authHeaders(),
     }).then((r) => handle<unknown>(r)),
-  trainModel: (id: string, params: TrainParams) => post(`/jobs/${id}/train`, params),
+  trainModel: (id: string, params: TrainParams) =>
+    post<QueuedResponse & { model_name: string }>(`/jobs/${id}/train`, params),
+  // Only a training that is still queued can be cancelled (409 once it runs).
+  cancelTraining: (id: string, modelName: string) =>
+    post<{ ok: boolean }>(`/jobs/${id}/models/${encodeURIComponent(modelName)}/cancel`),
 
   // Step 5
   setAttackConfig: (id: string, configs: ModelAttackConfig[]) =>
     post(`/jobs/${id}/attack-config`, configs),
 
   // Step 6
-  startAudit: (id: string) => post(`/jobs/${id}/start`),
+  startAudit: (id: string) => post<QueuedResponse>(`/jobs/${id}/start`),
+  // Only an audit that is still queued can be cancelled (409 once it runs).
+  cancelAudit: (id: string) => post<{ ok: boolean; status: string }>(`/jobs/${id}/cancel`),
 
   // Step 7
   getResults: (id: string) => get<{ job_id: string; results: ModelResult[] }>(`/jobs/${id}/results`),
@@ -143,9 +172,30 @@ export const api = {
   },
 };
 
+/** The server's `detail` text from a failed request (e.g. a 409 or 429), else the raw message. */
+export function errorDetail(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  try {
+    const parsed = JSON.parse(msg);
+    if (parsed && typeof parsed.detail === "string") return parsed.detail;
+  } catch { /* not JSON */ }
+  return msg;
+}
+
 // ---------------------------------------------------------------------------
 // Types (mirrors backend models.py)
 // ---------------------------------------------------------------------------
+
+/**
+ * Training and audits wait for a worker; queue_position is 1 for the next one to start.
+ * log_seq is where this run's lines start in the job log (pass it to logsSocketUrl).
+ */
+export interface QueuedResponse {
+  ok: boolean;
+  status: string;
+  queue_position?: number | null;
+  log_seq?: number;
+}
 
 export interface DataMeta {
   data_type: string;
@@ -187,6 +237,8 @@ export interface MetaValidationResult {
   ok: boolean;
   present_fields: string[];
   missing_fields: string[];
+  // Fields that are present but fail validation (e.g. train_result.accuracy > 1), or unknown extra keys.
+  invalid_fields?: string[];
   error?: string;
 }
 

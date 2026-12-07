@@ -16,20 +16,22 @@ from torch.utils.data import DataLoader
 from leakpro.attacks.attack_scheduler import AttackScheduler
 from leakpro.input_handler.abstract_input_handler import AbstractInputHandler
 from leakpro.input_handler.extraction_handler import ExtractionHandler
-from leakpro.input_handler.mia_handler import MIAHandler
+from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL_FILE, MIAHandler
 from leakpro.input_handler.minv_handler import MINVHandler
 from leakpro.input_handler.modality_extensions.image_extension import ImageAugmentor
 from leakpro.reporting.report_handler import ReportHandler
 from leakpro.schemas import EvalOutput, LeakProConfig, MIAMetaDataSchema, TrainingOutput
 from leakpro.utils.conversion import dataloader_to_config, get_model_init_params, loss_to_config, optimizer_to_config
-from leakpro.utils.import_helper import Any, Self
+from leakpro.utils.import_helper import Any, Self, Union
 from leakpro.utils.logger import add_file_handler, logger
+from leakpro.utils.safe_io import save_json, save_state_dict
 
 modality_extensions = {"tabular": None,
                        "image":ImageAugmentor,
                        "text":None,
                        "graph":None,
-                       "timeseries":None}
+                       "timeseries":None,
+                       "ehr":None}
 
 class LeakPro:
     """Main class for LeakPro."""
@@ -73,7 +75,13 @@ class LeakPro:
         add_file_handler(logger, log_path)
 
         # Initialize handler and attack scheduler
-        self.handler = self.setup_handler(user_input_handler, configs, model_handler)
+        # Synthetic-data audits interrogate a dataset rather than a trained
+        # model; their handler needs no train/eval wiring, so that path is
+        # prepared separately.
+        if configs.audit.attack_type == "synthetic":
+            self.handler = self.setup_synthetic_handler(user_input_handler, configs)
+        else:
+            self.handler = self.setup_handler(user_input_handler, configs, model_handler)
         self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
 
     def setup_handler(self:Self, user_input_handler:AbstractInputHandler, configs:dict,
@@ -138,6 +146,26 @@ class LeakPro:
                 )
 
     @staticmethod
+    def setup_synthetic_handler(user_input_handler: AbstractInputHandler, configs: dict) -> AbstractInputHandler:
+        """Prepare the dataset-only handler that a synthetic-data audit runs through.
+
+        Args:
+        ----
+            user_input_handler (AbstractInputHandler): Data handler providing the records.
+            configs (dict): The configuration object.
+
+        Returns:
+        -------
+            The handler with configs and modality extension attached.
+
+        """
+        handler = user_input_handler() if isinstance(user_input_handler, type) else user_input_handler
+        handler.configs = configs
+        extension_cls = modality_extensions[configs.audit.data_modality]
+        handler.modality_extension = extension_cls(handler) if extension_cls is not None else None
+        return handler
+
+    @staticmethod
     def make_mia_metadata(train_result: TrainingOutput,
                           optimizer: Optimizer,
                           loss_fn: Module,
@@ -181,11 +209,42 @@ class LeakPro:
             test_result = test_result
         )
 
+    @staticmethod
+    def save_mia_metadata(metadata: MIAMetaDataSchema, folder: Union[str, Path]) -> Path:
+        """Write target metadata to ``<folder>/model_metadata.json``, the file ``target.target_folder`` points at.
+
+        Returns the path written. Metadata is plain JSON, so LeakPro reads it back without running code.
+        """
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / TARGET_METADATA_FILE
+        save_json(metadata, path)
+        return path
+
+    @staticmethod
+    def save_target_model(model: Module, folder: Union[str, Path]) -> Path:
+        """Write ``model.state_dict()`` to ``<folder>/target_model.pt`` (loaded with ``torch.load(weights_only=True)``)."""
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / TARGET_MODEL_FILE
+        save_state_dict(model.state_dict(), path)
+        return path
+
     def run_audit(self:Self, create_pdf: bool = False, use_optuna: bool = False) -> list[Any]:
         """Run the audit."""
 
         audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
         results = [entry["result_object"] for entry in audit_results]
+
+        # EHR results include an HTML/text report with baselines and controls.
+        from leakpro.attacks.ehr_attacks.ehr_result import write_engine_reports  # noqa: PLC0415
+
+        try:
+            paths = write_engine_reports(results, self.report_dir)
+            if paths:
+                logger.info(f"EHR report written: {paths['html']}")
+        except Exception as e:  # noqa: BLE001 - keep framework reporting independent
+            logger.info(f"Could not write the EHR engine report: {e}")
 
         if create_pdf:
             logger.info("Creating PDF report")

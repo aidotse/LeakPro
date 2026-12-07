@@ -3,13 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import os
-import pickle
 import random
 
 import numpy as np
 from dotmap import DotMap
 from sklearn.preprocessing import OneHotEncoder
-from torch import from_numpy, save, optim, nn
+from torch import from_numpy, optim, nn
 from torch.utils.data import DataLoader
 from torch.nn import Linear, Module, ReLU
 
@@ -17,6 +16,7 @@ from leakpro.tests.constants import STORAGE_PATH, get_tabular_handler_config
 from leakpro.schemas import MIAMetaDataSchema, EvalOutput, TrainingOutput
 from leakpro.tests.input_handler.tabular_input_handler import TabularInputHandler
 from leakpro import LeakPro
+from leakpro.utils.safe_io import load_population, save_population_from_dataset
 
 class MLP(Module):
     def __init__(self, input_size, hidden_size, num_classes):
@@ -45,8 +45,8 @@ def setup_tabular_test()->None:
     # ensure mock dataset is correct
     assert os.path.exists(dataset_path)
 
-    with open(dataset_path, "rb") as data_file:
-        dataset = pickle.load(data_file)  # noqa: S301
+    population = load_population(dataset_path)
+    dataset = TabularInputHandler.UserDataset(population.data, population.targets, **population.params)
 
     # Ensure the dataset has the correct size and shape
     assert len(dataset) == parameters.data_points
@@ -75,7 +75,7 @@ def create_mock_tabular_dataset() -> str:
     n_continuous = parameters.n_continuous
     n_categorical = parameters.n_categorical
     num_classes = parameters.num_classes
-    dataset_name = "tabular_handler_dataset.pkl"
+    dataset_name = "tabular_handler_dataset.npz"
 
     continuous_data = np.random.randn(n_points, n_continuous)
 
@@ -89,14 +89,15 @@ def create_mock_tabular_dataset() -> str:
     categorical_one_hot = one_hot_encoder.fit_transform(categorical_data)
     combined_data = np.hstack([continuous_data, categorical_one_hot])
 
+    # Keys are strings because population params are stored as JSON.
     dec_to_onehot = {}
     for i in range(n_continuous):
-        dec_to_onehot[i] = [i] # Continuous features are identity-mapped
+        dec_to_onehot[str(i)] = [i] # Continuous features are identity-mapped
 
     n_cols = n_continuous
     for i in range(n_continuous, n_continuous + n_categorical):
-        dec_to_onehot[i] = list(one_hot_encoder.categories_[i - n_continuous] + n_cols)
-        n_cols += len(dec_to_onehot[i])
+        dec_to_onehot[str(i)] = (one_hot_encoder.categories_[i - n_continuous] + n_cols).tolist()
+        n_cols += len(dec_to_onehot[str(i)])
 
     one_hot_encoded = True
 
@@ -106,12 +107,11 @@ def create_mock_tabular_dataset() -> str:
     params = {"dec_to_onehot": dec_to_onehot, "one_hot_encoded": one_hot_encoded}
     dataset = TabularInputHandler.UserDataset(data, label, **params)
 
-    # Save the dataset to a .pkg file
-    pkg_file_path = STORAGE_PATH + "/" + dataset_name
-    with open(pkg_file_path, "wb") as pkg_file:
-        pickle.dump(dataset, pkg_file)
+    # Save the population: data + targets arrays and the JSON params in a LeakPro .npz
+    population_path = STORAGE_PATH + "/" + dataset_name
+    save_population_from_dataset(population_path, dataset)
 
-    return pkg_file_path, data.shape[1]
+    return population_path, data.shape[1]
 
 def create_mock_model_and_metadata(input_size:int, dataset) -> str:
     """Creates a mock model and saves it to a file."""
@@ -122,9 +122,7 @@ def create_mock_model_and_metadata(input_size:int, dataset) -> str:
 
     # Create a mock model
     model = MLP(input_size=input_size, hidden_size=64, num_classes=parameters.num_classes)
-    model_path = parameters.target_folder + "/target_model.pkl"
-    with open(model_path, "wb") as f:
-        save(model.state_dict(), f)
+    model_path = str(LeakPro.save_target_model(model, parameters.target_folder))
 
     # Create metadata
     train_result = TrainingOutput(model= model, metrics = EvalOutput(accuracy=0.9, loss=0.1))
@@ -145,9 +143,6 @@ def create_mock_model_and_metadata(input_size:int, dataset) -> str:
                                       test_indices=test_indices,
                                       dataset_name=dataset_name)
     
-    metadata_path = parameters.target_folder + "/model_metadata.pkl"
-
-    with open(metadata_path, "wb") as f:
-        pickle.dump(meta_data, f)
+    metadata_path = str(LeakPro.save_mia_metadata(meta_data, parameters.target_folder))
 
     return model_path, metadata_path

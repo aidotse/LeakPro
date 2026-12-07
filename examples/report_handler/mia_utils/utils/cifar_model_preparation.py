@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import torch.nn as nn
-from torch import optim, no_grad, save, sigmoid
+from torch import optim, no_grad, sigmoid
 
 from leakpro.utils.device import get_device, mark_step
 import torchvision.models as models
-import pickle
+from leakpro import LeakPro
+from leakpro.schemas import EvalOutput, TrainingOutput
 from tqdm import tqdm
 
 class ResNet18(nn.Module):
@@ -15,6 +16,7 @@ class ResNet18(nn.Module):
         super(ResNet18, self).__init__()
         self.model = models.resnet18(pretrained=False)
         self.model.fc = nn.Linear(self.model.fc.in_features, num_classes)
+        self.num_classes = num_classes  # read back by LeakPro.make_mia_metadata (init_params)
         self.init_params = {"num_classes": num_classes}
     
     def forward(self, x):
@@ -84,42 +86,21 @@ def create_trained_model_and_metadata(model,
 
     # Move the model back to the CPU
     model.to("cpu")
-    with open( train_config["run"]["log_dir"]+"/target_model.pkl", "wb") as f:
-        save(model.state_dict(), f)
+    log_dir = train_config["run"]["log_dir"]
+    # Weights as a state dict (<log_dir>/target_model.pt), metadata as JSON (<log_dir>/model_metadata.json).
+    LeakPro.save_target_model(model, log_dir)
 
-    # Create metadata and store it
-    meta_data = {}
-    meta_data["train_indices"] = train_loader.dataset.indices
-    meta_data["test_indices"] = test_loader.dataset.indices
-    meta_data["num_train"] = len(meta_data["train_indices"])
-    
-    # Write init params
-    meta_data["init_params"] = {}
-    for key, value in model.init_params.items():
-        meta_data["init_params"][key] = value
-    
-    # read out optimizer parameters
-    meta_data["optimizer"] = {}
-    meta_data["optimizer"]["name"] = optimizer.__class__.__name__.lower()
-    meta_data["optimizer"]["lr"] = optimizer.param_groups[0].get("lr", 0)
-    meta_data["optimizer"]["weight_decay"] = optimizer.param_groups[0].get("weight_decay", 0)
-    meta_data["optimizer"]["momentum"] = optimizer.param_groups[0].get("momentum", 0)
-    meta_data["optimizer"]["dampening"] = optimizer.param_groups[0].get("dampening", 0)
-    meta_data["optimizer"]["nesterov"] = optimizer.param_groups[0].get("nesterov", False)
-
-    # read out criterion parameters
-    meta_data["loss"] = {}
-    meta_data["loss"]["name"] = criterion.__class__.__name__.lower()
-
-    meta_data["batch_size"] = train_loader.batch_size
-    meta_data["epochs"] = epochs
-    meta_data["train_acc"] = train_acc
-    meta_data["test_acc"] = test_acc
-    meta_data["train_loss"] = train_loss
-    meta_data["test_loss"] = test_loss
-    meta_data["dataset"] = train_config["data"]["dataset"]
-    
-    with open("target/model_metadata.pkl", "wb") as f:
-        pickle.dump(meta_data, f)
+    meta_data = LeakPro.make_mia_metadata(
+        train_result=TrainingOutput(model=model, metrics=EvalOutput(accuracy=train_acc, loss=train_loss)),
+        optimizer=optimizer,
+        loss_fn=criterion,
+        dataloader=train_loader,
+        test_result=EvalOutput(accuracy=test_acc, loss=test_loss),
+        epochs=epochs,
+        train_indices=train_loader.dataset.indices,
+        test_indices=test_loader.dataset.indices,
+        dataset_name=train_config["data"]["dataset"],
+    )
+    LeakPro.save_mia_metadata(meta_data, log_dir)
     
     return train_accuracies, train_losses, test_accuracies, test_losses

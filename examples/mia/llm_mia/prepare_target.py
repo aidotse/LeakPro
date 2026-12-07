@@ -3,20 +3,18 @@
     python prepare_target.py --config train_config.yaml [--finetune-method full|lora]
 
 Writes, under ``run.log_dir``:
-    target_model.pkl     state dict of HFCausalLMWrapper (CPU tensors; LoRA merged)
-    model_metadata.pkl   MIAMetaDataSchema via LeakPro.make_mia_metadata
-and the population pickle at ``data.data_path``.
+    target_model.pt       state dict of HFCausalLMWrapper (LoRA merged), via LeakPro.save_target_model
+    model_metadata.json   MIAMetaDataSchema via LeakPro.make_mia_metadata + LeakPro.save_mia_metadata
+and the population ``.npz`` at ``data.data_path`` (leakpro.utils.safe_io.save_population).
 
 Mirrors the other examples' target-preparation step (cifar_main.ipynb etc.) for a causal LM.
 Members = ``train_indices``, non-members = ``test_indices``; both are disjoint chunks of the same split.
 """
 
 import argparse
-import pickle
 import random
 from pathlib import Path
 
-import joblib
 import numpy as np
 import torch
 import yaml
@@ -30,6 +28,7 @@ from llm_model_handler import LLMModelHandler
 
 from leakpro import LeakPro
 from leakpro.signals.token_evidence import CausalLMCollate
+from leakpro.utils.safe_io import load_population, save_population
 from leakpro.utils.seed import seed_everything
 
 
@@ -199,7 +198,10 @@ def main() -> None:
     data_path = Path(data_cfg["data_path"])
     source = data_cfg.get("source", "hf")
     if data_path.exists():
-        population = joblib.load(data_path)
+        # A population saved by an earlier run: the token-id arrays plus UserDataset's params (pad_token_id).
+        # Variable-length ids come back as an object array of 1-D int64 arrays, fixed-length ones as a tensor.
+        pop = load_population(data_path)
+        population = LLMDataHandler.UserDataset(pop.data, pop.targets, **pop.params)
         print(f"loaded population from {data_path} ({len(population)} sequences)")
         # Re-derive the split rather than trusting a second copy of it: for `local` it must match
         # exactly which file each row came from, which only `_build_population_from_local_json` knows.
@@ -214,7 +216,9 @@ def main() -> None:
         val_indices = []
         population = LLMDataHandler.UserDataset(ids, ids, pad_token_id=pad_token_id)
         data_path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(population, data_path)
+        # Save the population for LeakPro: token ids as data and targets (labels == input ids) plus the
+        # UserDataset's constructor param. The ragged ids are stored flat with offsets, no pickle.
+        save_population(data_path, data=ids, targets=ids, pad_token_id=pad_token_id)
         print(f"saved population to {data_path} ({len(population)} sequences: "
               f"{len(train_indices)} members from {data_cfg['train_path']}, "
               f"{len(test_indices)} non-members from {data_cfg['test_path']})")
@@ -226,7 +230,9 @@ def main() -> None:
             ids = LLMDataHandler.as_object_array(seqs)
         population = LLMDataHandler.UserDataset(ids, ids, pad_token_id=pad_token_id)
         data_path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(population, data_path)
+        # Save the population for LeakPro: token ids as data and targets (labels == input ids) plus the
+        # UserDataset's constructor param. An (N, T) tensor stays a tensor; ragged ids are stored flat.
+        save_population(data_path, data=ids, targets=ids, pad_token_id=pad_token_id)
         print(f"saved population to {data_path} ({len(population)} sequences)")
 
         train_indices, test_indices, val_indices = _member_nonmember_val_split(
@@ -282,16 +288,14 @@ def main() -> None:
 
     model = train_result.model
     model.to("cpu")
-    with open(log_dir / "target_model.pkl", "wb") as f:
-        torch.save({k: v.cpu() for k, v in model.state_dict().items()}, f)
+    LeakPro.save_target_model(model, log_dir)  # <log_dir>/target_model.pt (state dict)
 
     metadata = LeakPro.make_mia_metadata(
         train_result=train_result, optimizer=optimizer, loss_fn=criterion, dataloader=train_loader,
         test_result=test_result, epochs=train_cfg["epochs"], train_indices=train_indices,
         test_indices=test_indices, dataset_name=data_cfg.get("hf_dataset", data_cfg.get("train_path", "local")),
     )
-    with open(log_dir / "model_metadata.pkl", "wb") as f:
-        pickle.dump(metadata, f)
+    LeakPro.save_mia_metadata(metadata, log_dir)  # <log_dir>/model_metadata.json
     print(f"wrote target to {log_dir}")
 
 

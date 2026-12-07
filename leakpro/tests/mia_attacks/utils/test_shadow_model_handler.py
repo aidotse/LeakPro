@@ -4,7 +4,6 @@
 #
 """Test the shadow model handler module."""
 import os
-import pickle
 
 import numpy as np
 from pytest import raises
@@ -13,6 +12,7 @@ from leakpro.attacks.utils.shadow_model_handler import ShadowModelHandler, audit
 from leakpro.schemas import EvalOutput, LossConfig, OptimizerConfig, ShadowModelConfig, ShadowModelTrainingSchema, TrainingOutput
 from leakpro.tests.constants import get_shadow_model_config
 from leakpro.tests.input_handler.image_input_handler import ImageInputHandler
+from leakpro.utils.safe_io import save_json
 from leakpro.utils.save_load import hash_indices
 
 def test_shadow_model_handler_singleton(image_handler:ImageInputHandler) -> None:
@@ -76,11 +76,11 @@ def test_shadow_model_creation_and_loading(image_handler:ImageInputHandler) -> N
     entries = os.listdir(sm.storage_path)
     n_entries_phase1 = len(entries)
     assert n_entries_phase1 - n_entries_start == 2*n_models
-    assert f"metadata_{indx}.pkl" in entries
-    assert f"shadow_model_{indx}.pkl" in entries
+    assert f"metadata_{indx}.json" in entries
+    assert f"shadow_model_{indx}.pt" in entries
 
     # Test loading
-    meta= sm._load_metadata(sm.storage_path + f"/metadata_{indx}.pkl")
+    meta= sm._load_metadata(sm.storage_path + f"/metadata_{indx}.json", ShadowModelTrainingSchema)
     assert meta.num_train == training_fraction * len(image_handler.test_indices)
     assert meta.batch_size == image_handler.configs.shadow_model.batch_size
     assert meta.optimizer_params == image_handler.configs.shadow_model.optimizer.params
@@ -234,10 +234,8 @@ def test_shadow_model_filter_requires_full_config_match(image_handler: ImageInpu
         }
     )
 
-    with open(tmp_path / "metadata_0.pkl", "wb") as file:
-        pickle.dump(matching_metadata, file)
-    with open(tmp_path / "metadata_1.pkl", "wb") as file:
-        pickle.dump(stale_metadata, file)
+    save_json(matching_metadata, tmp_path / "metadata_0.json")
+    save_json(stale_metadata, tmp_path / "metadata_1.json")
 
     all_indices, filtered_indices = sm._filter(data_size=5)
 
@@ -320,8 +318,7 @@ def test_filter_rejects_shadow_models_from_different_population(image_handler: I
         "population_hash": "stale_hash_from_old_split",
     }
     stale_metadata = ShadowModelTrainingSchema(**metadata_kwargs)
-    with open(tmp_path / "metadata_0.pkl", "wb") as f:
-        pickle.dump(stale_metadata, f)
+    save_json(stale_metadata, tmp_path / "metadata_0.json")
 
     all_indices, filtered_indices = sm._filter(data_size=5)
 

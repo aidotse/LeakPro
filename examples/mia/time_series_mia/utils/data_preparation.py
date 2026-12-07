@@ -2,7 +2,7 @@
 # Copyright 2023-2026 Lindholmen Science Park AB
 # SPDX-License-Identifier: Apache-2.0
 #
-import os, pickle, joblib, torch, random, numpy as np, pandas as pd
+import os, torch, random, numpy as np, pandas as pd
 
 from scipy.io import loadmat
 from sklearn.preprocessing import RobustScaler, MinMaxScaler, StandardScaler, FunctionTransformer
@@ -11,26 +11,95 @@ from torch.utils.data import DataLoader, Dataset, TensorDataset, Subset
 from sklearn.model_selection import train_test_split
 from mne.io import read_raw_edf
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import save_population
 from leakpro import AbstractInputHandler
 
 
+class AffineScaler:
+    """Per-variable scaling x_scaled = (x - center) / scale, rebuilt from two arrays.
+
+    Every scaler this example supports (none, standard, minmax, robust) is affine per variable, so a
+    fitted sklearn scaler reduces to a `center` and a `scale` array. Those arrays are what the
+    population file stores; a fitted sklearn object cannot be stored without pickle.
+    """
+
+    def __init__(self, center, scale):
+        self.center = np.asarray(center, dtype=np.float64)
+        self.scale = np.asarray(scale, dtype=np.float64)
+
+    @classmethod
+    def from_sklearn(cls, scaler, num_variables):
+        """Read center/scale off a fitted FunctionTransformer, StandardScaler, MinMaxScaler or RobustScaler."""
+        center, scale = np.zeros(num_variables), np.ones(num_variables)
+        if isinstance(scaler, StandardScaler):
+            center = scaler.mean_ if scaler.mean_ is not None else center
+            scale = scaler.scale_ if scaler.scale_ is not None else scale
+        elif isinstance(scaler, RobustScaler):
+            center = scaler.center_ if scaler.center_ is not None else center
+            scale = scaler.scale_ if scaler.scale_ is not None else scale
+        elif isinstance(scaler, MinMaxScaler):   # x_scaled = x * scale_ + min_
+            center, scale = -scaler.min_ / scaler.scale_, 1.0 / scaler.scale_
+        elif not isinstance(scaler, FunctionTransformer) or scaler.func is not None:
+            raise NotImplementedError(f"Cannot express {scaler!r} as a per-variable affine scaling")
+        return cls(center, scale)
+
+    def transform(self, x):
+        return (x - self.center) / self.scale
+
+    def inverse_transform(self, x):
+        return x * self.scale + self.center
+
+
 class IndividualizedDataset(AbstractInputHandler.UserDataset):
-    def __init__(self, data:tensor, targets:tensor, individual_indices:list[tuple[int,int]], scaler, stride, val_set=None, num_val_individuals=0):
+    def __init__(self, data:tensor, targets:tensor, individual_indices, stride, scaling="none",
+                 scaler_center=None, scaler_scale=None, val_data=None, val_targets=None, num_val_individuals=0):
         self.data = data
         self.targets = targets
-        self.scaler = scaler
         self.stride = stride
-        
+
+        # The fitted scaler is kept as two arrays (see AffineScaler); `self.scaler` rebuilds it on demand.
+        self.scaling = scaling
+        num_variables = targets.size(2)
+        self.scaler_center = np.zeros(num_variables) if scaler_center is None else np.asarray(scaler_center)
+        self.scaler_scale = np.ones(num_variables) if scaler_scale is None else np.asarray(scaler_scale)
+
         self.lookback = data.size(1)
         self.horizon = targets.size(1)
-        self.num_variables = targets.size(2)
+        self.num_variables = num_variables
 
-        self.individual_indices = individual_indices    # individual_indices[i] is a tuple [start_index, end_index) for individual i
-        self.num_individuals = len(individual_indices)
+        # individual_indices[i] = [start_index, end_index) of individual i's samples, as an (n, 2) int array
+        self.individual_indices = np.asarray(individual_indices, dtype=np.int64).reshape(-1, 2)
+        self.num_individuals = len(self.individual_indices)
         self.samples_per_individual = data.size(0) // self.num_individuals
 
-        self.val_set = val_set  # either None or a TensorDataset
-        self.num_val_individuals = num_val_individuals 
+        # Samples of the validation individuals (kept out of the audit), or None. `self.val_set` wraps them.
+        self.val_data = val_data
+        self.val_targets = val_targets
+        self.num_val_individuals = num_val_individuals
+
+    @property
+    def scaler(self):
+        return AffineScaler(self.scaler_center, self.scaler_scale)
+
+    @property
+    def val_set(self):
+        """Validation samples as a TensorDataset, or None when there are no validation individuals."""
+        if self.val_data is None or len(self.val_data) == 0:
+            return None
+        return TensorDataset(torch.as_tensor(self.val_data), torch.as_tensor(self.val_targets))
+
+    def return_params(self):
+        """The constructor arguments besides data and targets (what the population file stores)."""
+        return {
+            "individual_indices": self.individual_indices,
+            "stride": self.stride,
+            "scaling": self.scaling,
+            "scaler_center": self.scaler_center,
+            "scaler_scale": self.scaler_scale,
+            "val_data": self.val_data,
+            "val_targets": self.val_targets,
+            "num_val_individuals": self.num_val_individuals,
+        }
 
     def __len__(self):
         return len(self.data)
@@ -252,10 +321,7 @@ def dataset_matches_params(dataset_name, dataset, lookback, horizon, num_individ
         expected_num_time_steps = num_time_steps - lookback - horizon + 1
         matching_num_time_steps = (len(dataset) // dataset.num_individuals) == expected_num_time_steps
 
-    if scaling.lower() == "none":
-        matching_scaler = dataset.scaler.__class__.__name__ == "FunctionTransformer"
-    else:
-        matching_scaler = dataset.scaler.__class__.__name__.replace("Scaler", "").lower() == scaling.lower()
+    matching_scaler = dataset.scaling.lower() == scaling.lower()
 
     # Check all parameters
     return (
@@ -339,23 +405,38 @@ def preprocess_dataset(dataset_name, path, lookback, horizon, num_individuals, s
             x_val.append(xi)
             y_val.append(yi)
 
-    # Keep track of sample indices for each individual time series
+    # Keep track of sample indices for each individual time series: row i is [start, end) of individual i
     num_samples_per_individual = len(x[0])
-    individual_indices = [(0 + num_samples_per_individual*i, num_samples_per_individual*(i+1)) for i in range(len(x))]
+    individual_indices = np.array([[num_samples_per_individual*i, num_samples_per_individual*(i+1)] for i in range(len(x))], dtype=np.int64)
 
-    # Construct validation set
+    # Validation samples (None if there are no validation individuals)
     if len(x_val) > 0:
         x_val, y_val = torch.cat(x_val, dim=0), torch.cat(y_val, dim=0)
-        val_set = TensorDataset(x_val, y_val)
     else:
-        val_set = None
+        x_val, y_val = None, None
 
-    # Concatenate samples and save dataset
+    # The fitted scaler as two arrays, so it can be stored (and inverted) without pickle
+    affine = AffineScaler.from_sklearn(scaler, data_concatenated.shape[-1])
+
+    # Concatenate samples and build the dataset
     x, y = torch.cat(x, dim=0), torch.cat(y, dim=0)
-    dataset = IndividualizedDataset(x, y, individual_indices, scaler, stride, val_set, len(val_individuals))
-    with open(f"{path}/{dataset_name}.pkl", "wb") as file:
-        pickle.dump(dataset, file)
-        print(f"Save data to {path}/{dataset_name}.pkl") 
+    dataset = IndividualizedDataset(x, y, individual_indices, stride, scaling=scaling,
+                                    scaler_center=affine.center, scaler_scale=affine.scale,
+                                    val_data=x_val, val_targets=y_val, num_val_individuals=len(val_individuals))
+
+    # Save the population for LeakPro: the sample/target arrays plus the IndividualizedDataset's constructor params.
+    # LeakPro rebuilds it from target.data_path in audit.yaml as UserDataset(data, targets, **params).
+    population_path = f"{path}/{dataset_name}.npz"
+    save_population(population_path, data=x, targets=y,
+                    individual_indices=individual_indices,   # (num_individuals, 2) int array of [start, end)
+                    stride=stride,
+                    scaling=scaling,
+                    scaler_center=affine.center,             # x_scaled = (x - scaler_center) / scaler_scale
+                    scaler_scale=affine.scale,
+                    val_data=x_val,                          # validation samples (early stopping), or None
+                    val_targets=y_val,
+                    num_val_individuals=len(val_individuals))
+    print(f"Saved data to {population_path}")
 
     return dataset
 

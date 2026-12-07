@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import sys
 import threading
 import uuid
@@ -12,20 +11,14 @@ import yaml
 from pathlib import Path
 from typing import Any
 
+from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE
+from leakpro.schemas import MIAMetaDataSchema
+from leakpro.utils.safe_io import load_json
+
+from . import joblog
+from .errors import client_error, new_error_id, user_code_traceback
+
 logger = logging.getLogger("leakpro.webapp.worker")
-
-
-# ---------------------------------------------------------------------------
-# Log capture
-# ---------------------------------------------------------------------------
-
-class _QueueHandler(logging.Handler):
-    def __init__(self, q: queue.Queue) -> None:
-        super().__init__()
-        self._q = q
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self._q.put(self.format(record))
 
 
 # ---------------------------------------------------------------------------
@@ -148,17 +141,22 @@ def run_audit_job(
     job_id: str,
     job_dir: Path,
     job_state: dict[str, Any],
-    log_q: queue.Queue,
+    log_q: Any,
     save_job: Any = None,
 ) -> None:
-    """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place."""
-    leakpro_logger = logging.getLogger("leakpro")
-    handler = _QueueHandler(log_q)
-    handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s"))
-    leakpro_logger.addHandler(handler)
+    """Runs inside a ThreadPoolExecutor thread. Updates job_state in-place.
+
+    ``log_q`` is the job's log (a :class:`joblog.JobLog`, or anything with ``put``).
+    """
+    # print() output and leakpro log records of this thread go to this job's log; other jobs'
+    # records do not (see joblog.py).
+    joblog.set_sink(log_q.put)
 
     try:
+        # Queued until now; persisted so a restart turns it into "failed", not "queued".
         job_state["status"] = "running"
+        if save_job:
+            save_job(job_id)
         log_q.put(f"[worker] Starting audit for job {job_id}")
 
         models: list[dict] = job_state.get("models", [])
@@ -179,24 +177,17 @@ def run_audit_job(
 
             log_q.put(f"[worker] Auditing model: {model_name}")
 
-            # Guard: if weights were saved as .pt (old naming), rename to .pkl
             target_folder_path = job_dir / "models" / model_name
-            pt_path  = target_folder_path / "target_model.pt"
-            pkl_path = target_folder_path / "target_model.pkl"
-            if pt_path.exists() and not pkl_path.exists():
-                import shutil as _shutil
-                _shutil.copy2(pt_path, pkl_path)
-                log_q.put(f"[worker] Renamed target_model.pt → target_model.pkl for {model_name}")
 
-            # Guard: skip if model_metadata.pkl is missing
-            if not (target_folder_path / "model_metadata.pkl").exists():
-                log_q.put(f"[worker] WARNING: skipping {model_name} — model_metadata.pkl not found")
+            # Guard: skip if model_metadata.json is missing
+            if not (target_folder_path / TARGET_METADATA_FILE).exists():
+                log_q.put(f"[worker] WARNING: skipping {model_name} — {TARGET_METADATA_FILE} not found")
                 all_results.append({
                     "model_name": model_name,
                     "source": model_spec.get("source", "?"),
                     "dpsgd": False,
                     "attacks": [],
-                    "error": "model_metadata.pkl missing — re-train or upload metadata to include this model",
+                    "error": f"{TARGET_METADATA_FILE} missing — re-train or upload metadata to include this model",
                 })
                 continue
 
@@ -226,7 +217,6 @@ def run_audit_job(
                 import importlib.util as _ilu
                 import torch.nn as _nn
                 import inspect as _inspect
-                import joblib as _joblib
                 _spec = _ilu.spec_from_file_location("_arch_probe", arch_py)
                 _mod = _ilu.module_from_spec(_spec)
                 _spec.loader.exec_module(_mod)
@@ -237,7 +227,7 @@ def run_audit_job(
                 if _candidates:
                     chosen = _candidates[0]
                     try:
-                        _meta = _joblib.load(target_folder_path / "model_metadata.pkl")
+                        _meta = load_json(target_folder_path / TARGET_METADATA_FILE, MIAMetaDataSchema)
                         _init_keys = set(_meta.init_params.keys())
                         for _cls in _candidates:
                             _sig_params = set(_inspect.signature(_cls.__init__).parameters) - {"self"}
@@ -291,72 +281,6 @@ def run_audit_job(
                 # Add leakpro root to path if needed
                 if str(_LEAKPRO_ROOT) not in sys.path:
                     sys.path.insert(0, str(_LEAKPRO_ROOT))
-
-                # Register dataset_handler.py under its original module name so joblib can
-                # deserialise population pickles that reference the original class path.
-                # Original name is inferred from the handler class name:
-                #   CelebADataHandler → celebA_data_handler
-                #   CifarDataHandler  → cifar_data_handler
-                _dh_path = job_dir / "dataset_handler.py"
-                if _dh_path.exists():
-                    import importlib.util as _ilu_dh
-                    _dh_spec = _ilu_dh.spec_from_file_location("dataset_handler", _dh_path)
-                    _dh_mod = _ilu_dh.module_from_spec(_dh_spec)
-                    _dh_spec.loader.exec_module(_dh_mod)
-                    sys.modules["dataset_handler"] = _dh_mod
-                    for _attr in dir(_dh_mod):
-                        _obj = getattr(_dh_mod, _attr, None)
-                        if (isinstance(_obj, type)
-                                and hasattr(_obj, "UserDataset")
-                                and _attr not in ("AbstractInputHandler", "object")):
-                            _orig = _attr.replace("DataHandler", "_data_handler") \
-                                        .replace("InputHandler", "_input_handler")
-                            _orig = _orig[0].lower() + _orig[1:]
-                            if _orig not in sys.modules:
-                                sys.modules[_orig] = _dh_mod
-                                log_q.put(f"[worker] Registered dataset_handler.py as '{_orig}' for pickle deserialization")
-
-                # Stub out leakpro.dataset so joblib can deserialise old GeneralDataset pickles.
-                # MIAHandler._load_population accesses .data and .targets; the old class stored
-                # them as .x and .y — the stub aliases them transparently.
-                import types as _types
-                import numpy as _np
-
-                if "leakpro.dataset" not in sys.modules:
-                    _ds_stub = _types.ModuleType("leakpro.dataset")
-
-                    class _GeneralDataset:
-                        def __getattr__(self, name: str):
-                            import torch as _torch
-                            d = object.__getattribute__(self, "__dict__")
-                            if name == "data":
-                                x = d.get("x", d.get("X", _np.array([])))
-                                if isinstance(x, _np.ndarray):
-                                    x = x.astype(_np.float32) / 255.0 if x.dtype == _np.uint8 else x.astype(_np.float32)
-                                    if x.ndim == 4 and x.shape[-1] in (1, 3, 4) and x.shape[1] > 4:
-                                        x = x.transpose(0, 3, 1, 2)
-                                    x = _torch.from_numpy(x)
-                                return x
-                            if name == "targets":
-                                y = d.get("y", d.get("Y", _np.array([])))
-                                if isinstance(y, _np.ndarray):
-                                    import torch as _t
-                                    y = _t.from_numpy(y).long()
-                                return y
-                            raise AttributeError(name)
-
-                        def __len__(self) -> int:
-                            d = object.__getattribute__(self, "__dict__")
-                            for k in ("x", "X", "data"):
-                                if k in d:
-                                    return len(d[k])
-                            return 0
-
-                        def __getitem__(self, idx):
-                            return self.data[idx], self.targets[idx]
-
-                    _ds_stub.GeneralDataset = _GeneralDataset
-                    sys.modules["leakpro.dataset"] = _ds_stub
 
                 from leakpro import LeakPro  # noqa: PLC0415
 
@@ -427,21 +351,30 @@ def run_audit_job(
             finally:
                 temp_yaml.unlink(missing_ok=True)
 
+        # The final lines go out before the final status: the log stream sends __STATUS__ and closes
+        # once it sees done/failed, after one last read of the log.
+        log_q.put("[worker] All audits complete.")
         job_state["results"] = all_results
         job_state["status"] = "done"
         if save_job:
             save_job(job_id)
-        log_q.put("[worker] All audits complete.")
 
-    except Exception as e:  # noqa: BLE001
-        import traceback
-        job_state["status"] = "failed"
-        job_state["error"] = str(e)
+    # BaseException: a sys.exit() in uploaded code (handler.py, arch.py) must fail the job too, or it
+    # stays "running" and can never be deleted, cancelled or started again until a restart.
+    except BaseException as e:  # noqa: BLE001
+        # /status gets the one-line client-safe form; the log stream gets only the frames in the
+        # operator's own code. Both log the full traceback server-side with their error id.
+        eid = new_error_id()
+        job_state["error"] = client_error(e, "Audit failed", job_dir, error_id=eid)
+        for line in user_code_traceback(e, job_dir, "[worker] FAILED", error_id=eid, log=False).splitlines():
+            log_q.put(line)
+        job_state["status"] = "failed"  # after the traceback lines, as above
         if save_job:
             save_job(job_id)
-        log_q.put(f"[worker] FAILED: {e}\n{traceback.format_exc()}")
+        if not isinstance(e, (Exception, SystemExit)):
+            raise
     finally:
-        leakpro_logger.removeHandler(handler)
+        joblog.set_sink(None)
 
 
 def _serialise_result(r: Any) -> dict:

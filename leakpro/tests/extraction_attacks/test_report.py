@@ -2,7 +2,6 @@
 
 import json
 import shutil
-import logging
 from pathlib import Path
 
 import numpy as np
@@ -52,14 +51,14 @@ def test_report_handler_renders_extraction_next_to_mia(tmp_path: Path) -> None:
     assert "\\section{Training-data extraction}" in tex and "Phase 2: expansion" in tex
 
 
-def test_unknown_result_types_are_skipped_not_fatal(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_unknown_result_types_are_rejected_audit_results_accepted(tmp_path: Path) -> None:
     class SomethingElse:
         pass
 
-    with caplog.at_level(logging.WARNING, logger="leakpro"):
-        handler = ReportHandler(results=[SomethingElse(), _result()], report_dir=str(tmp_path))
-    assert len(handler.results) == 1
-    assert "SomethingElse cannot be rendered" in caplog.text
+    with pytest.raises(AssertionError, match="not a registered result type"):
+        ReportHandler(results=[SomethingElse(), _result()], report_dir=str(tmp_path))
+    handler = ReportHandler(results=[_result()], report_dir=str(tmp_path))
+    assert len(handler.results) == 1 and list(handler.audit_result_types) == ["ExtractionResult"]
 
 
 def test_custom_audit_result_gets_its_own_section(tmp_path: Path) -> None:

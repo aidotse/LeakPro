@@ -11,6 +11,7 @@ from torch.nn import Module
 from leakpro.input_handler.minv_handler import MINVHandler
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
+from leakpro.utils.safe_io import load_state_dict
 
 from .generator_handler import GeneratorHandler
 
@@ -44,7 +45,7 @@ class GANHandler(GeneratorHandler):
         self.discriminator = self.discriminator_blueprint(**self.disc_init_params)
         if self.discriminator_checkpoint and os.path.exists(self.discriminator_checkpoint):
             logger.info(f"Loading discriminator model from {self.discriminator_checkpoint}")
-            self.discriminator.load_state_dict(torch.load(self.discriminator_checkpoint))
+            self.discriminator.load_state_dict(load_state_dict(self.discriminator_checkpoint))
         return self.discriminator
 
     def get_discriminator(self) -> Module:

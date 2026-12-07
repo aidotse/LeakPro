@@ -33,7 +33,9 @@ venv/
 *.swo
 *~
 
-# Local configuration
+# Local configuration and secrets (the webapp token is mounted as a Docker secret, never baked in)
 .env
 .env.*
+**/secrets/
+webapp_cache/
 CLAUDE.local.md

@@ -149,6 +149,9 @@ dmypy.json
 # pytype static type analyzer
 .pytype/
 
+# ruff
+.ruff_cache/
+
 # Cython debug symbols
 cython_debug/
 
@@ -181,6 +184,9 @@ env.yml
 
 # Webapp runtime
 webapp_jobs/
+webapp_cache/
+# Docker secret with the webapp token (see leakpro/webapp/docker-compose.secret.yml)
+leakpro/webapp/secrets/
 
 # Webapp upload helpers + local datasets (not part of the library; like webapp_celebA_files / webapp_cifar_files)
 webapp_los_files/
@@ -190,6 +196,10 @@ leakpro/webapp/frontend/.vite/
 
 # Ignore data and model folders
 **/data/*
+!leakpro/ehr_engine/data/*.py
+output/
+output_*/
+output_full
 data/cifar*
 data/CINIC*
 attack_objects/
@@ -211,3 +221,6 @@ img_align_celeba
 optuna_results.txt
 echr*
 nohup*
+# GIA example outputs and downloaded weights
+examples/gia/**/outputs/
+examples/gia/**/model_cache/

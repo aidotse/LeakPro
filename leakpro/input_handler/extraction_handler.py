@@ -9,15 +9,15 @@ Extraction only queries the target: it generates text and scores likelihoods. So
 criterion, no training and no evaluation. The handler provides:
 
 * ``target_model``: built from ``target.module_path`` / ``target.model_class``. If
-  ``target.target_folder`` holds ``model_metadata.pkl`` (and ``target_model.pkl``), the model is
-  rebuilt from its ``init_params`` and saved weights, exactly as for MIA. Otherwise the class is
+  ``target.target_folder`` holds ``model_metadata.json`` (and ``target_model.pt``), the model is
+  rebuilt from its ``init_params`` and saved weights, as for MIA. Otherwise the class is
   instantiated without arguments, which suits a wrapper around an off-the-shelf checkpoint.
 * ``tokenizer``: from the user handler's ``get_tokenizer(self)`` if it defines one, else
   ``transformers.AutoTokenizer`` on the model's ``pretrained_name_or_path``.
 
-The model class and saved weights are loaded with the helpers the other handlers use
-(:func:`~leakpro.input_handler.user_imports.load_model_blueprint`,
-:func:`~leakpro.utils.save_load.safe_torch_load`). Attacker inputs, such as the prefix pool of
+The model class and saved files are loaded with the helpers the other handlers use
+(:func:`~leakpro.input_handler.user_imports.load_model_blueprint`, :mod:`leakpro.utils.safe_io`:
+JSON metadata, weights with ``torch.load(weights_only=True)``, no pickle). Attacker inputs, such as the prefix pool of
 conditional prompting, belong to the attack config, not to the target.
 """
 
@@ -25,13 +25,11 @@ import types
 from pathlib import Path
 from typing import Any, Optional
 
-import joblib
-from pydantic import BaseModel
-
+from leakpro.input_handler.mia_handler import TARGET_METADATA_FILE, TARGET_MODEL_FILE
 from leakpro.input_handler.user_imports import load_model_blueprint
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
-from leakpro.utils.save_load import safe_torch_load
+from leakpro.utils.safe_io import check_legacy_sibling, load_json, load_state_dict, normalize_param
 
 
 class ExtractionHandler:
@@ -53,20 +51,20 @@ class ExtractionHandler:
 
     def _load_target_model(self: Self) -> None:
         folder = Path(self.configs.target.target_folder)
-        metadata_path = folder / "model_metadata.pkl"
-        weights_path = folder / "target_model.pkl"
+        metadata_path = folder / TARGET_METADATA_FILE
+        weights_path = folder / TARGET_MODEL_FILE
+        check_legacy_sibling(metadata_path, "model_metadata.pkl")
+        check_legacy_sibling(weights_path, "target_model.pkl")
         if metadata_path.exists():
-            with metadata_path.open("rb") as f:
-                metadata = joblib.load(f)
-            init_params = metadata.init_params if isinstance(metadata, BaseModel) else metadata["init_params"]
+            metadata = load_json(metadata_path)
+            init_params = normalize_param(metadata.get("init_params") or {}, "init_params")
             self.target_model = self.target_model_blueprint(**init_params)
             if weights_path.exists():
-                with weights_path.open("rb") as f:
-                    self.target_model.load_state_dict(safe_torch_load(f))
+                self.target_model.load_state_dict(load_state_dict(weights_path))
             logger.info(f"Loaded target model from {folder}")
         else:
             self.target_model = self.target_model_blueprint()
-            logger.info(f"No model_metadata.pkl in {folder}; instantiated {type(self.target_model).__name__}() as is")
+            logger.info(f"No {TARGET_METADATA_FILE} in {folder}; instantiated {type(self.target_model).__name__}() as is")
         self.target_model.eval()
 
     @property

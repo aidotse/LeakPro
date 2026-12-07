@@ -7,12 +7,10 @@
 These cover the vulnerabilities fixed in the webapp hardening pass:
 unauthenticated access, cross-site requests, path traversal through
 ``model_name``, unconfined server-side paths, and code execution during
-metadata deserialization.
+deserialization of uploaded datasets, weights and metadata.
 """
 
-import contextlib
 import os
-import pickle
 import tempfile
 from pathlib import Path
 
@@ -84,7 +82,7 @@ class TestPathValidation:
 
 
 class _Canary:
-    """Pickle payload that would run a command on a vulnerable loader."""
+    """Pickle payload that would run a command on a vulnerable loader (``torch.save`` pickles it)."""
 
     def __init__(self: Self, marker: str) -> None:
         self.marker = marker
@@ -92,67 +90,6 @@ class _Canary:
     def __reduce__(self: Self) -> tuple:
         """Return the os.system call a vulnerable unpickler would execute."""
         return (os.system, (f"touch {self.marker}",))
-
-
-class _FakeMetadata:
-    """Stand-in for a real metadata object of a non-allowlisted class."""
-
-    def __init__(self: Self) -> None:
-        self.train_indices = [1, 2]
-        self.optimizer = "adam"
-        self.epochs = 5
-
-
-class TestRestrictedUnpickler:
-    """The restricted unpickler must never resolve an attacker-chosen callable."""
-
-    def test_does_not_execute_payload(self: Self) -> None:
-        """A malicious pickle is inert under RestrictedUnpickler."""
-        from leakpro.webapp.backend.security import RestrictedUnpickler
-
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / "EXECUTED"
-            payload = Path(tmp) / "payload.pkl"
-            payload.write_bytes(pickle.dumps(_Canary(str(marker))))
-
-            # Sanity check: the payload really is dangerous to a plain loader.
-            with open(payload, "rb") as handle:
-                pickle.load(handle)  # noqa: S301
-            assert marker.exists(), "payload should execute under plain pickle.load"
-            marker.unlink()
-
-            # Refusing to load (raising) is an acceptable outcome; executing is not.
-            with open(payload, "rb") as handle, contextlib.suppress(Exception):
-                RestrictedUnpickler(handle).load()
-            assert not marker.exists(), "RestrictedUnpickler must not execute the payload"
-
-    def test_preserves_field_names(self: Self) -> None:
-        """Metadata validation still sees which fields a pickle contains."""
-        from leakpro.webapp.backend.security import RestrictedUnpickler
-
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "meta.pkl"
-            path.write_bytes(pickle.dumps({"epochs": 5, "train_indices": [1, 2]}))
-            with open(path, "rb") as handle:
-                loaded = RestrictedUnpickler(handle).load()
-            assert set(loaded) == {"epochs", "train_indices"}
-
-    def test_preserves_field_names_of_custom_class(self: Self) -> None:
-        """A non-allowlisted class becomes a stub whose __dict__ keeps the fields.
-
-        This is the case validate_model_metadata actually depends on: real
-        metadata is a ModelMetadata *object*, and its field names survive only
-        through the stub's __setstate__.
-        """
-        from leakpro.webapp.backend.security import RestrictedUnpickler
-
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "meta.pkl"
-            path.write_bytes(pickle.dumps(_FakeMetadata()))
-            with open(path, "rb") as handle:
-                loaded = RestrictedUnpickler(handle).load()
-            assert type(loaded).__name__ == "Stub__FakeMetadata"
-            assert set(loaded.__dict__) == {"train_indices", "optimizer", "epochs"}
 
 
 class TestApiBoundary:
@@ -197,11 +134,32 @@ class TestApiBoundary:
             res = client.post(
                 f"/jobs/{job_id}/upload/weights",
                 params={"model_name": hostile},
-                files={"file": ("w.pkl", b"data", "application/octet-stream")},
+                files={"file": ("w.pt", b"data", "application/octet-stream")},
                 headers=auth,
             )
             assert res.status_code == 400
         assert not escape_target.exists()
+
+    def test_validate_metadata_reports_non_json_file(self: Self) -> None:
+        """An uploaded pickle / truncated file is reported as not JSON, not as 'all fields present'."""
+        client, auth = self._client()
+        job_id = client.post("/jobs", headers=auth).json()["job_id"]
+
+        def validate(content: bytes) -> dict:
+            client.post(f"/jobs/{job_id}/upload/model-metadata", params={"model_name": "m"},
+                        files={"file": ("model_metadata.json", content, "application/json")}, headers=auth)
+            return client.post(f"/jobs/{job_id}/validate/model-metadata", params={"model_name": "m"},
+                               headers=auth).json()
+
+        res = validate(b"\x80\x04\x95pickle bytes")
+        assert res["ok"] is False and res["present_fields"] == []
+        assert "epochs" in res["missing_fields"] and "not valid JSON" in res["error"]
+
+        res = validate(b"[1, 2]")  # JSON, but not an object
+        assert res["ok"] is False and res["present_fields"] == [] and res["error"]
+
+        res = validate(b'{"epochs": 1}')  # still reports the missing fields individually
+        assert res["ok"] is False and "epochs" in res["present_fields"] and "train_indices" in res["missing_fields"]
 
     def test_query_token_not_accepted_on_http(self: Self) -> None:
         """?token= must not authenticate HTTP routes — it lands in access logs."""
@@ -237,7 +195,138 @@ class TestApiBoundary:
         res = client.post(
             f"/jobs/{job_id}/upload/weights",
             params={"model_name": "good_model"},
-            files={"file": ("w.pkl", b"data", "application/octet-stream")},
+            files={"file": ("w.pt", b"data", "application/octet-stream")},
             headers=auth,
         )
         assert res.status_code == 200
+
+
+def _valid_metadata_json() -> str:
+    """A minimal valid model_metadata.json."""
+    from leakpro.schemas import DataLoaderConfig, EvalOutput, LossConfig, MIAMetaDataSchema, OptimizerConfig
+
+    return MIAMetaDataSchema(
+        train_indices=[0, 1], test_indices=[2, 3], num_train=2, init_params={"num_classes": 2},
+        optimizer=OptimizerConfig(name="adam", params={"lr": 0.01}),
+        criterion=LossConfig(name="crossentropyloss", params={}),
+        data_loader=DataLoaderConfig(params={"batch_size": 2, "shuffle": True}),
+        epochs=1, train_result=EvalOutput(accuracy=0.75, loss=0.5),
+        test_result=EvalOutput(accuracy=0.5, loss=0.7), dataset="toy",
+    ).model_dump_json()
+
+
+class TestUploadsAreNeverUnpickled:
+    """Datasets, weights and metadata are read in formats that cannot run code (F-01/F-02/F-03)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_jobs_root(self: Self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from leakpro.webapp.backend import main as backend_main
+
+        monkeypatch.setattr(backend_main, "JOBS_ROOT", tmp_path)
+        self.marker = tmp_path / "EXECUTED"
+
+    def _client(self: Self) -> tuple:
+        from fastapi.testclient import TestClient
+
+        from leakpro.webapp.backend import security
+        from leakpro.webapp.backend.main import app
+
+        client = TestClient(app)
+        auth = {"Authorization": f"Bearer {security.API_TOKEN}"}
+        return client, auth, client.post("/jobs", headers=auth).json()["job_id"]
+
+    def _payload(self: Self) -> bytes:
+        import io
+
+        import torch
+
+        buf = io.BytesIO()
+        torch.save({"weight": torch.ones(1), "x": _Canary(str(self.marker))}, buf)
+        return buf.getvalue()
+
+    def test_pickled_dataset_upload_rejected(self: Self) -> None:
+        """A .pkl dataset gets a 400 pointing at the migration guide and is never loaded."""
+        client, auth, job_id = self._client()
+        res = client.post(f"/jobs/{job_id}/upload/data", headers=auth,
+                          files={"file": ("data.pkl", self._payload(), "application/octet-stream")})
+        assert res.status_code == 400
+        assert "MIGRATING_FROM_PICKLE" in res.text
+        assert not self.marker.exists()
+
+    def test_unknown_dataset_format_rejected(self: Self) -> None:
+        """Only the safe formats are accepted."""
+        client, auth, job_id = self._client()
+        res = client.post(f"/jobs/{job_id}/upload/data", headers=auth,
+                          files={"file": ("data.pt", self._payload(), "application/octet-stream")})
+        assert res.status_code == 400
+        assert not self.marker.exists()
+
+    def test_pickle_disguised_as_metadata_is_not_executed(self: Self) -> None:
+        """/validate and /check read model_metadata.json as JSON, so a pickle there is just invalid."""
+        client, auth, job_id = self._client()
+        params = {"model_name": "m"}
+        res = client.post(f"/jobs/{job_id}/upload/model-metadata", params=params, headers=auth,
+                          files={"file": ("model_metadata.json", self._payload(), "application/json")})
+        assert res.status_code == 200
+        res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth)
+        assert res.status_code == 200
+        assert res.json()["ok"] is False
+        assert client.post(f"/jobs/{job_id}/arch-config", headers=auth,
+                           json={"preset": "tabular_mlp"}).status_code == 200
+        client.post(f"/jobs/{job_id}/check", params=params, headers=auth)
+        assert not self.marker.exists()
+
+    def test_pickled_weights_are_not_executed(self: Self) -> None:
+        """The compatibility check loads weights with weights_only=True only."""
+        client, auth, job_id = self._client()
+        params = {"model_name": "m"}
+        client.post(f"/jobs/{job_id}/upload/weights", params=params, headers=auth,
+                    files={"file": ("w.pt", self._payload(), "application/octet-stream")})
+        assert client.post(f"/jobs/{job_id}/arch-config", headers=auth,
+                           json={"preset": "tabular_mlp"}).status_code == 200
+        res = client.post(f"/jobs/{job_id}/check", params=params, headers=auth)
+        assert res.status_code == 200
+        assert res.json()["ok"] is False
+        assert not self.marker.exists()
+
+    def test_valid_metadata_json_validates(self: Self) -> None:
+        """A model_metadata.json written by LeakPro passes validation."""
+        client, auth, job_id = self._client()
+        params = {"model_name": "m"}
+        client.post(f"/jobs/{job_id}/upload/model-metadata", params=params, headers=auth,
+                    files={"file": ("model_metadata.json", _valid_metadata_json().encode(), "application/json")})
+        res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth)
+        assert res.json() == {"ok": True, "present_fields": res.json()["present_fields"], "missing_fields": [],
+                              "invalid_fields": []}
+
+    def test_metadata_missing_fields_are_reported(self: Self) -> None:
+        """Missing fields come from the pydantic ValidationError."""
+        import json
+
+        client, auth, job_id = self._client()
+        params = {"model_name": "m"}
+        meta = json.loads(_valid_metadata_json())
+        del meta["epochs"], meta["dataset"]
+        client.post(f"/jobs/{job_id}/upload/model-metadata", params=params, headers=auth,
+                    files={"file": ("model_metadata.json", json.dumps(meta).encode(), "application/json")})
+        res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth).json()
+        assert res["ok"] is False
+        assert set(res["missing_fields"]) == {"epochs", "dataset"}
+        assert res["invalid_fields"] == []
+
+    def test_metadata_invalid_fields_are_not_reported_as_missing(self: Self) -> None:
+        """A present field with a bad nested value is invalid, not missing; unknown keys are invalid too."""
+        import json
+
+        client, auth, job_id = self._client()
+        params = {"model_name": "m"}
+        meta = json.loads(_valid_metadata_json())
+        meta["train_result"]["accuracy"] = 1.2
+        meta["unexpected"] = 1
+        client.post(f"/jobs/{job_id}/upload/model-metadata", params=params, headers=auth,
+                    files={"file": ("model_metadata.json", json.dumps(meta).encode(), "application/json")})
+        res = client.post(f"/jobs/{job_id}/validate/model-metadata", params=params, headers=auth).json()
+        assert res["ok"] is False
+        assert res["missing_fields"] == []
+        assert res["invalid_fields"] == ["train_result", "unexpected"]
+        assert "train_result" in res["present_fields"]

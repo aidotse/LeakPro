@@ -4,12 +4,13 @@
 #
 import os
 import numpy as np
-import pickle
 from sklearn.model_selection import train_test_split
 from torchvision import transforms
 from torchvision.datasets import CIFAR10, CIFAR100
 from torch.utils.data import Dataset, Subset, DataLoader
 from torch import tensor, float32, cat
+
+from leakpro.utils.safe_io import save_population
 
 
 
@@ -89,11 +90,12 @@ def get_cifar_dataloader(data_path, train_config):
     
     population_dataset = CifarDataset.from_cifar(config=train_config, download=True, transform=transform)
 
-    file_path =  "data/"+ cifar_type + ".pkl"
+    file_path =  "data/"+ cifar_type + ".npz"
     if not os.path.exists(file_path):
-        with open(file_path, "wb") as file:
-            pickle.dump(population_dataset, file)
-            print(f"Save data to {file_path}.pkl")
+        # Save the population for LeakPro: the normalized image tensor and the labels. CifarDataset's
+        # transform and indices stay at their defaults (None), so no extra params are stored.
+        save_population(file_path, data=population_dataset.x, targets=population_dataset.y)
+        print(f"Save data to {file_path}")
     
     dataset_size = len(population_dataset)
     train_size = int(train_fraction * dataset_size)

@@ -130,7 +130,8 @@ from leakpro.signals.token_evidence import CausalLMModel
 from leakpro.utils.device import get_device
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
-from leakpro.utils.save_load import fingerprint_model, safe_torch_load
+from leakpro.utils.safe_io import load_state_dict
+from leakpro.utils.save_load import fingerprint_model
 
 PHASE_INITIAL = "initial"
 PHASE_EXPANSION = "expansion"
@@ -429,7 +430,7 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
             last = max(done)
             saved = stage.path / f"rng_{last:06d}.pt"
             if done == set(range(last + 1)) and saved.exists():
-                set_rng_state(safe_torch_load(saved))
+                set_rng_state(load_state_dict(saved))
                 return last + 1
             logger.warning(f"{stage.path.name}: no random state saved with the finished batches; starting again")
             for path in stage.path.glob("batch_*.jsonl"):
@@ -652,7 +653,7 @@ class AttackMemorizationExtraction(AbstractExtractionAttack):
                                 on_epoch_end=lambda done: torch.save(lora_state(self._peft), checkpoint(done)))
             stage.write([], info={"corpus_size": len(corpus), "losses": losses})
             logger.info(f"LoRA: Phase 4 uses the adapter of epoch {epoch}")
-        load_lora_state(self._peft, safe_torch_load(checkpoint(epoch)))
+        load_lora_state(self._peft, load_state_dict(checkpoint(epoch)))
         logger.info(f"LoRA: base model {param_dtypes(self._peft, trainable=False)}, "
                     f"adapter weights {param_dtypes(self._peft, trainable=True)}")
         self._peft.eval()

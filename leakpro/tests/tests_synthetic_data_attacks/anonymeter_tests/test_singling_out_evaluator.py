@@ -511,3 +511,32 @@ def test_singling_out_evaluator_with_numeric_categorical_column() -> None:
 
     assert soe.syn["code"].dtype.name == "category"
     assert isinstance(soe.naive_queries, singl_ev.UniqueSinglingOutQueries)
+
+
+def test_singling_out_evaluator_reproducible_with_seed() -> None:
+    """Identical seed yields bit-identical singling-out results."""
+    ori = pd.DataFrame({"code": [1, 2, 3], "value": [10, 20, 30]})
+    syn = pd.DataFrame({"code": [1, 2, 1], "value": [10, 20, 10]})
+    kwargs: dict = dict(
+        ori=ori,
+        syn=syn,
+        n_cols=1,
+        n_attacks=3,
+        seed=5,
+        categorical_threshold=2,
+        numerical_to_categorical=True,
+        n_jobs=1,
+    )
+    first = singl_ev.SinglingOutEvaluator(**kwargs).evaluate()
+    second = singl_ev.SinglingOutEvaluator(**kwargs).evaluate()
+    assert first.pack_results() == second.pack_results()
+
+
+def test_singling_out_evaluator_seed_none_keeps_legacy_sampling() -> None:
+    """seed=None (default) still runs the unseeded legacy path."""
+    ori = pd.DataFrame({"code": [1, 2, 3], "value": [10, 20, 30]})
+    results = singl_ev.SinglingOutEvaluator(
+        ori=ori, syn=ori, n_cols=1, n_attacks=3, categorical_threshold=2,
+        numerical_to_categorical=True, n_jobs=1,
+    ).evaluate()
+    assert isinstance(results, EvaluationResults)

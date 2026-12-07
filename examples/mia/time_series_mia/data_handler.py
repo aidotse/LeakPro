@@ -10,7 +10,7 @@ import torch
 import random
 import numpy as np
 from torch import optim
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, TensorDataset
 from tqdm import tqdm
 from leakpro.schemas import TrainingOutput, EvalOutput
 from leakpro.utils.device import get_device, mark_step
@@ -150,8 +150,18 @@ class IndividualizedInputHandler(AbstractInputHandler):
             self.data = data
             self.targets = targets
 
+            # The params stored in the population .npz by utils/data_preparation.py: individual_indices,
+            # stride, scaling, scaler_center, scaler_scale, val_data, val_targets, num_val_individuals
             for key, value in kwargs.items():
                 setattr(self, key, value)
+
+        @property
+        def val_set(self):
+            """Validation samples (used for early stopping in train()) as a TensorDataset, or None."""
+            val_data = getattr(self, "val_data", None)
+            if val_data is None or len(val_data) == 0:
+                return None
+            return TensorDataset(torch.as_tensor(val_data), torch.as_tensor(self.val_targets))
 
         def __len__(self):
             return len(self.targets)

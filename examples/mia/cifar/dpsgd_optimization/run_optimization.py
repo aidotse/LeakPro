@@ -30,7 +30,6 @@ Usage:
 import argparse
 import hashlib
 import json
-import pickle
 import sys
 import time
 from pathlib import Path
@@ -43,13 +42,15 @@ from torch.nn.functional import softmax
 from torch.utils.data import DataLoader, TensorDataset
 
 EXAMPLE_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(Path(__file__).resolve().parent))  # make dp_handler importable (also for unpickling)
-sys.path.insert(0, str(EXAMPLE_DIR))  # cifar_data_handler is needed to unpickle cifar10.pkl
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # make dp_handler importable
+sys.path.insert(0, str(EXAMPLE_DIR))  # cifar_data_handler rebuilds the cifar10.npz population
 
+from cifar_data_handler import CifarDataHandler  # noqa: E402
 from dp_handler import CifarDPHandler, SmallCNN, dp_train  # noqa: E402
 from sklearn.metrics import balanced_accuracy_score, roc_auc_score  # noqa: E402
 
 from leakpro import LeakPro  # noqa: E402
+from leakpro.utils.safe_io import load_population, save_json, save_population, save_state_dict  # noqa: E402
 from leakpro.optimization import (  # noqa: E402
     TABULATED_FPRS,
     KnobSpace,
@@ -105,7 +106,7 @@ def evaluate_utility(model: nn.Module, loader: DataLoader, metric: str, device: 
 # Campaign plumbing
 # --------------------------------------------------------------------------- #
 def build_population(cfg: PrivacyUtilityConfig, out_dir: Path) -> dict:
-    """Normalize a CIFAR-10 subset, pickle it as the audit population, carve index roles.
+    """Normalize a CIFAR-10 subset, save it as the audit population (.npz), carve index roles.
 
     The population is stored as a ``CifarDPHandler.UserDataset`` (normalized data),
     which is what LeakPro loads via ``target.data_path``. Members are the target's
@@ -127,8 +128,13 @@ def build_population(cfg: PrivacyUtilityConfig, out_dir: Path) -> dict:
             "makes the references' training-set size match the target's (full mimicry)."
         )
 
-    with (EXAMPLE_DIR / "data" / "cifar10.pkl").open("rb") as f:
-        dataset = pickle.load(f)
+    cifar_path = EXAMPLE_DIR / "data" / "cifar10.npz"
+    if not cifar_path.exists():
+        raise FileNotFoundError(f"{cifar_path} not found. Build it with the data-preparation cells of "
+                                "examples/mia/cifar/cifar_main.ipynb first.")
+    # Rebuild the CIFAR population: raw [0, 1] images plus the stored per-channel mean/std.
+    cifar = load_population(cifar_path)
+    dataset = CifarDataHandler.UserDataset(cifar.data, cifar.targets, **cifar.params)
     x = ((dataset.data - dataset.mean) / dataset.std).float()
     y = dataset.targets.long()
 
@@ -136,9 +142,10 @@ def build_population(cfg: PrivacyUtilityConfig, out_dir: Path) -> dict:
     order = rng.permutation(len(x))[:s.pop_size]
 
     population = CifarDPHandler.UserDataset(x[order], y[order])
-    pop_path = out_dir / "population.pkl"
-    with pop_path.open("wb") as f:
-        pickle.dump(population, f)
+    pop_path = out_dir / "population.npz"
+    # Save the population for LeakPro: the normalized images and their labels. CifarDPHandler.UserDataset
+    # takes no extra constructor params, so none are stored.
+    save_population(pop_path, data=population.data, targets=population.targets)
 
     return {
         "path": str(pop_path),
@@ -181,8 +188,8 @@ def _write_audit_yaml(path: Path, pop_path: str, target_folder: Path,  # noqa: P
 
 def make_objective(cfg: PrivacyUtilityConfig, pop: dict, out_dir: Path, device: str):  # noqa: ANN201
     """Build the optimization objective: train a target under a config, gate it, audit with real RMIA."""
-    with open(pop["path"], "rb") as f:
-        population = pickle.load(f)
+    stored = load_population(pop["path"])
+    population = CifarDPHandler.UserDataset(stored.data, stored.targets, **stored.params)
     x = population.data
     y = population.targets
     train_idx = np.array(pop["train_indices"])
@@ -196,12 +203,11 @@ def make_objective(cfg: PrivacyUtilityConfig, pop: dict, out_dir: Path, device: 
         epochs = int(config.get("epochs", cfg.epochs))  # epochs may itself be a knob
 
         # 1. Write the direct DP-SGD knobs; both target and shadow training read these.
-        dpsgd_path = target_folder / "dpsgd_dic.pkl"
-        with dpsgd_path.open("wb") as f:
-            pickle.dump({"noise_multiplier": config["noise_multiplier"],
-                         "max_grad_norm": config["max_grad_norm"],
-                         "delta": cfg.delta,
-                         "accountant": cfg.accountant}, f)
+        dpsgd_path = target_folder / "dpsgd_config.json"
+        save_json({"noise_multiplier": config["noise_multiplier"],
+                   "max_grad_norm": config["max_grad_norm"],
+                   "delta": cfg.delta,
+                   "accountant": cfg.accountant}, dpsgd_path)
 
         # 2. Train the target under the knobs (the same dp_train the shadow models use).
         batch_size = int(config["batch_size"])
@@ -230,16 +236,14 @@ def make_objective(cfg: PrivacyUtilityConfig, pop: dict, out_dir: Path, device: 
 
         # 4. Persist the target in the layout LeakPro's MIAHandler reads.
         state_dict = unwrapped_state_dict(train_result.model)
-        with (target_folder / "target_model.pkl").open("wb") as f:
-            torch.save(state_dict, f)
+        save_state_dict(state_dict, target_folder / "target_model.pt")
         test_result = CifarDPHandler().eval(test_loader, train_result.model, criterion)
         metadata = LeakPro.make_mia_metadata(
             train_result=train_result, optimizer=optimizer, loss_fn=criterion,
             dataloader=train_loader, test_result=test_result, epochs=epochs,
             train_indices=pop["train_indices"], test_indices=pop["test_indices"],
             dataset_name="cifar10_pet")
-        with (target_folder / "model_metadata.pkl").open("wb") as f:
-            pickle.dump(metadata, f)
+        LeakPro.save_mia_metadata(metadata, target_folder)  # -> target_folder/model_metadata.json
 
         # 5. Audit the saved target with the real RMIA attack through the pipeline.
         audit_dir = trial_dir / "audit"

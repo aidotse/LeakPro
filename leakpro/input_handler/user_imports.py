@@ -11,7 +11,7 @@ import sys
 
 from torch import nn, optim
 
-from leakpro.utils.import_helper import Callable, ModuleType
+from leakpro.utils.import_helper import Callable, ModuleType, Tuple
 from leakpro.utils.logger import logger
 
 
@@ -56,8 +56,8 @@ def get_class_from_module(module:ModuleType, class_name:str) -> Callable:
             return obj
     raise ValueError(f"Class {class_name} not found in module {module.__name__}")
 
-def load_model_blueprint(module_path: str, model_class: str, role: str = "target") -> Callable:
-    """The model class ``model_class`` from the file ``module_path`` (``target.module_path`` / ``model_class``).
+def load_model_module(module_path: str, model_class: str, role: str = "target") -> Tuple[ModuleType, Callable]:
+    """The module loaded from the file ``module_path`` and its class ``model_class``.
 
     Shared by the input handlers, so every attack type resolves a model class the same way.
     """
@@ -66,11 +66,17 @@ def load_model_blueprint(module_path: str, model_class: str, role: str = "target
     if module_path is None:
         raise ValueError(f"{role} module_path not found in configs.")
     try:
-        blueprint = get_class_from_module(import_module_from_file(module_path), model_class)
+        module = import_module_from_file(module_path)
+        blueprint = get_class_from_module(module, model_class)
     except Exception as e:
         raise ValueError(f"Failed to create the {role} model blueprint from {model_class} in {module_path}") from e
     logger.info(f"{role.capitalize()} model blueprint created from {model_class} in {module_path}.")
-    return blueprint
+    return module, blueprint
+
+
+def load_model_blueprint(module_path: str, model_class: str, role: str = "target") -> Callable:
+    """The model class ``model_class`` from the file ``module_path`` (``target.module_path`` / ``model_class``)."""
+    return load_model_module(module_path, model_class, role)[1]
 
 
 def get_optimizer_mapping() -> dict:

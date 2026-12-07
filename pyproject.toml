@@ -24,21 +24,30 @@ dependencies = [
   "threadpoolctl",
   "pydantic",
   "ts2vec",
-  "umap-learn"
+  "umap-learn",
+  "pyarrow",
+  "sqlalchemy>=2.0",
+  "psycopg2-binary>=2.9"
 ]
 
+[project.scripts]
+leakpro-ehr = "leakpro.ehr_engine.cli:main"
+
 [project.optional-dependencies]
-mia = ["torch", "torchvision", "optuna", "opacus", "mne", "pytorch-tcn"]
-synthetic = ["numba", "pydantic", "transformers", "sentence-transformers"]
-federated = ["torch", "torchvision", "torchmetrics", "pytorch-ignite", "optuna", "albumentations"]
-minv = ["torch", "torchvision", "optuna", "kornia", "blobfile", "lpips", "robustness", "mpi4py"]
+# torch>=2.6 everywhere: LeakPro loads every checkpoint with torch.load(weights_only=True), which is only
+# safe from 2.6 on (CVE-2025-32434 allowed code execution even with weights_only=True before that).
+mia = ["torch>=2.6", "torchvision", "optuna", "opacus", "mne", "pytorch-tcn"]
+synthetic = ["torch>=2.6", "numba", "pydantic", "transformers", "sentence-transformers"]
+federated = ["torch>=2.6", "torchvision", "torchmetrics", "pytorch-ignite", "optuna", "albumentations",
+             "diffusers>=0.27", "cma>=3.3", "lpips"]
+minv = ["torch>=2.6", "torchvision", "optuna", "kornia", "blobfile", "lpips", "robustness", "mpi4py"]
 # LLM membership-inference attacks (leakpro/attacks/mia_attacks/llm). The attacks themselves
 # only need torch; the extras are for the example that fine-tunes and loads HuggingFace models.
-llm = ["torch", "transformers", "datasets", "accelerate", "peft"]
+llm = ["torch>=2.6", "transformers", "datasets", "accelerate", "peft"]
 # Memorization extraction attacks (leakpro/attacks/extraction_attacks). Phases 1-2 need only torch;
 # transformers provides HuggingFace models, tokenizers and generate(), elasticsearch the verifier for
 # large corpora, and peft the LoRA fine-tuning of the optional Phases 3-4.
-extraction = ["torch", "transformers", "elasticsearch", "peft"]
+extraction = ["torch>=2.6", "transformers", "elasticsearch", "peft"]
 # Habana Gaudi (HPU) extras. `habana-torch-plugin` itself must be pulled from
 # Habana's index (see docs.habana.ai); we list `lightning-habana` here as it
 # resolves cleanly from PyPI. Run `python -m leakpro.utils.hardware_setup
@@ -68,6 +77,8 @@ dev = [
   "mpi4py",          # from minv
   "opacus",          # from mia
   "albumentations",  # federated example
+  "diffusers>=0.27",  # from federated (GIA diffusion priors and their tests)
+  "cma>=3.3",         # from federated (GIA CMA-ES driver and its tests)
   "ipywidgets",      # notebook progress bars for examples
   "requests",
   "pip-licenses",
@@ -114,6 +125,7 @@ exclude = [
 
 lint.ignore = [
   "D401", # non-imperative-mood
+  "PLR0917", # too-many-positional-arguments; same policy as PLR0913
   "PD901", # Avoid using df variable name as pd.Dataframe
   "PD011", # pandas-use-of-dot-values
   "PLR0913", # too-many-arguments in function
@@ -124,3 +136,12 @@ lint.ignore = [
   "D202", # No blank lines allowed after function docstring
   "F811" # redefinition of function
 ]
+
+# LeakPro never reads or writes pickle: use leakpro.utils.safe_io. leakpro/tests/test_no_pickle.py
+# enforces the same (plus torch.load(weights_only=True)) across library, webapp, tests and examples.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pickle".msg = "Unpickling runs code; use leakpro.utils.safe_io (npz / JSON / weights_only state dicts)."
+"dill".msg = "Unpickling runs code; use leakpro.utils.safe_io."
+"cloudpickle".msg = "Unpickling runs code; use leakpro.utils.safe_io."
+"joblib.load".msg = "joblib.load unpickles; use leakpro.utils.safe_io. (joblib.Parallel is fine.)"
+"joblib.dump".msg = "joblib.dump writes pickle; use leakpro.utils.safe_io. (joblib.Parallel is fine.)"

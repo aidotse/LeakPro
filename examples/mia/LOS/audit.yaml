@@ -25,8 +25,8 @@ audit:  # Configurations for auditing
 #   model_class: "LR" 
 #   target_folder: "./target_LR" 
 #   # Data paths
-#   data_path: "./data/LR_data/dataset.pkl" #unflattened dataset for GRUD in GRUD_data direcotry and flattened dataset for LR in LR_data directory
-#   dpsgd_path: "./target_LR/dpsgd_dic.pkl"
+#   data_path: "./data/LR_data/dataset.npz" #unflattened dataset for GRUD in GRUD_data direcotry and flattened dataset for LR in LR_data directory
+#   dpsgd_path: "./target_LR/dpsgd_config.json"
 
 
 # ## GRUD model configurations
@@ -36,8 +36,8 @@ audit:  # Configurations for auditing
 #   model_class: "GRUD"
 #   target_folder: "./target_GRUD"
 #   # Data paths
-#   data_path: "./data/GRUD_data/dataset.pkl" #unflattened dataset for GRUD in GRUD_data direcotry and flattened dataset for LR in LR_data directory
-#   dpsgd_path: "./target_GRUD/dpsgd_dic.pkl"
+#   data_path: "./data/GRUD_data/dataset.npz" #unflattened dataset for GRUD in GRUD_data direcotry and flattened dataset for LR in LR_data directory
+#   dpsgd_path: "./target_GRUD/dpsgd_config.json"
 
 ### GRUD model configurations with DP-SGD
 target:
@@ -46,8 +46,8 @@ target:
   model_class: "GRUD"
   target_folder: "./target_GRUD_dpsgd"
   # Data paths
-  data_path: "./data/GRUD_data/dataset.pkl" #unflattened dataset for GRUD in GRUD_data direcotry and flattened dataset for LR in LR_data directory
-  dpsgd_path: "./target_GRUD_dpsgd/dpsgd_dic.pkl"
+  data_path: "./data/GRUD_data/dataset.npz" #unflattened dataset for GRUD in GRUD_data direcotry and flattened dataset for LR in LR_data directory
+  dpsgd_path: "./target_GRUD_dpsgd/dpsgd_config.json"
 
 shadow_model:
 
