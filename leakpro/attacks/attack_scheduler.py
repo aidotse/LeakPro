@@ -4,6 +4,7 @@
 #
 """Module that contains the AttackScheduler class, which is responsible for creating and executing attacks."""
 
+import importlib
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -12,6 +13,16 @@ from leakpro.schemas import AuditConfig
 from leakpro.utils.import_helper import Any, Dict, Self
 from leakpro.utils.logger import logger
 from leakpro.utils.seed import MAX_SEED, seed_everything
+
+# attack_type -> (module, factory class, label for logs); imported only when that attack type is used.
+_ATTACK_FACTORIES = {
+    "mia": ("leakpro.attacks.mia_attacks.attack_factory_mia", "AttackFactoryMIA", "MIA"),
+    "gia": ("leakpro.attacks.gia_attacks.attack_factory_gia", "AttackFactoryGIA", "GIA"),
+    "minv": ("leakpro.attacks.minv_attacks.attack_factory_minv", "AttackFactoryMINV", "MINV"),
+    "synthetic": ("leakpro.attacks.ehr_attacks.attack_factory_ehr", "AttackFactoryEHR", "EHR synthetic-data"),
+    "extraction": ("leakpro.attacks.extraction_attacks.attack_factory_extraction", "AttackFactoryExtraction",
+                   "Extraction"),
+}
 
 
 class AttackScheduler:
@@ -87,45 +98,17 @@ class AttackScheduler:
 
     def _initialize_factory(self:Self, attack_type:str) -> None:
         """Conditionally import attack factories based on attack."""
-        if attack_type == "mia":
-            try:
-                from leakpro.attacks.mia_attacks.attack_factory_mia import AttackFactoryMIA  # noqa: I001, PLC0415
-                self.attack_factory = AttackFactoryMIA
-                logger.info("MIA attack factory loaded.")
-            except ImportError as e:
-                logger.error("Failed to import MIA attack module.")
-                raise ImportError("MIA attack module is not available.") from e
-
-        elif attack_type == "gia":
-            try:
-                from leakpro.attacks.gia_attacks.attack_factory_gia import AttackFactoryGIA # noqa: I001, PLC0415
-                self.attack_factory = AttackFactoryGIA
-                logger.info("GIA attack factory loaded.")
-            except ImportError as e:
-                logger.error("Failed to import GIA attack module.")
-                raise ImportError("GIA attack module is not available.") from e
-
-        elif attack_type == "minv":
-            try:
-                from leakpro.attacks.minv_attacks.attack_factory_minv import AttackFactoryMINV # noqa: I001, PLC0415
-                self.attack_factory = AttackFactoryMINV
-                logger.info("MINV attack factory loaded.")
-            except ImportError as e:
-                logger.error("Failed to import MINV attack module.")
-                raise ImportError("MINV attack module is not available.") from e
-
-        elif attack_type == "synthetic":
-            try:
-                from leakpro.attacks.ehr_attacks.attack_factory_ehr import AttackFactoryEHR  # noqa: I001, PLC0415
-                self.attack_factory = AttackFactoryEHR
-                logger.info("EHR synthetic-data attack factory loaded.")
-            except ImportError as e:
-                logger.error("Failed to import EHR attack module.")
-                raise ImportError("EHR attack module is not available.") from e
-
-        else:
-            logger.error(f"Unsupported attack type: {self.attack_type}")
-            raise ValueError(f"Unsupported attack type: {attack_type}. Must be one of 'mia', 'gia', 'minv' or 'synthetic'.")
+        if attack_type not in _ATTACK_FACTORIES:
+            logger.error(f"Unsupported attack type: {attack_type}")
+            raise ValueError(f"Unsupported attack type: {attack_type}. "
+                             f"Must be one of {', '.join(repr(t) for t in _ATTACK_FACTORIES)}.")
+        module_name, class_name, label = _ATTACK_FACTORIES[attack_type]
+        try:
+            self.attack_factory = getattr(importlib.import_module(module_name), class_name)
+        except ImportError as e:
+            logger.error(f"Failed to import {label} attack module.")
+            raise ImportError(f"{label} attack module is not available.") from e
+        logger.info(f"{label} attack factory loaded.")
 
     def add_attack(self:Self, attack: Any) -> None:
         """Add an attack to the list of attacks."""

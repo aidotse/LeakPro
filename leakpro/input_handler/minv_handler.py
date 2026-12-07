@@ -11,7 +11,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from leakpro.input_handler.user_imports import get_class_from_module, import_module_from_file
+from leakpro.input_handler.user_imports import load_model_blueprint
 from leakpro.schemas import LossConfig, MIAMetaDataSchema
 from leakpro.utils.import_helper import Self
 from leakpro.utils.logger import logger
@@ -60,21 +60,7 @@ class MINVHandler:
 
     def _load_model_class(self:Self) -> None:
         """Get the model class blueprint from the target module."""
-        model_class = self.configs.target.model_class
-        if model_class is None:
-            raise ValueError("model_class not found in configs.")
-
-        module_path=self.configs.target.module_path
-        if module_path is None:
-            raise ValueError("module_path not found in configs.")
-
-        try:
-            target_module = import_module_from_file(module_path)
-            self.target_model_blueprint = get_class_from_module(target_module, model_class)
-            logger.info(f"Target model blueprint created from {model_class} in {module_path}.")
-        except Exception as e:
-            raise ValueError(f"Failed to create the target model blueprint from {model_class} in {module_path}") from e
-
+        self.target_model_blueprint = load_model_blueprint(self.configs.target.module_path, self.configs.target.model_class)
 
     @staticmethod
     def _load_metadata(model_folder: str, role: str) -> MIAMetaDataSchema:
@@ -123,19 +109,9 @@ class MINVHandler:
         role: str = "model",
     ) -> nn.Module:
         """Load a trained model and metadata from an explicit model config."""
-        if model_class is None:
-            raise ValueError(f"{role} model_class not found in configs.")
-        if module_path is None:
-            raise ValueError(f"{role} module_path not found in configs.")
+        model_blueprint = load_model_blueprint(module_path, model_class, role)
         if model_folder is None:
             raise ValueError(f"{role} model folder not found in configs.")
-
-        try:
-            model_module = import_module_from_file(module_path)
-            model_blueprint = get_class_from_module(model_module, model_class)
-            logger.info(f"{role.capitalize()} model blueprint created from {model_class} in {module_path}.")
-        except Exception as e:
-            raise ValueError(f"Failed to create the {role} model blueprint from {model_class} in {module_path}") from e
 
         model_metadata = self._load_metadata(model_folder, role)
         model = model_blueprint(**model_metadata.init_params)

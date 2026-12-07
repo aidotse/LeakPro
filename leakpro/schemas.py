@@ -151,7 +151,7 @@ class AuditConfig(BaseModel):
     """Configuration for the audit process."""
 
     random_seed: int = Field(default=42, ge=0, le=MAX_SEED, description="Random seed for reproducibility")
-    attack_type: Literal["mia", "gia", "minv", "synthetic"] = Field(..., description="Type of attack: must be one of ['mia', 'gia', 'minv', 'synthetic]")  # noqa: E501
+    attack_type: Literal["mia", "gia", "minv", "synthetic", "extraction"] = Field(..., description="Type of attack: must be one of ['mia', 'gia', 'minv', 'synthetic', 'extraction']")  # noqa: E501
     attack_list: List[Dict[str, Any]] = Field(..., min_length=1, description="Must have at least one attack")
     hyper_param_search: bool = Field(default=False, description="Whether to perform hyperparameter search")
     data_modality: Literal["image", "tabular", "text", "graph", "timeseries", "ehr"] = Field(..., description="Type of data modality: must be one of ['image', 'tabular', 'text', 'graph', 'timeseries', 'ehr']")  # noqa: E501
@@ -174,7 +174,7 @@ class TargetConfig(BaseModel):
     module_path: Annotated[str, Field(pattern=r".*\.py$", description="Path to the target model module")]
     model_class: str = Field(..., description="Class name of the model")
     target_folder: str = Field(..., description="Directory where target model data is stored")
-    data_path: str = Field(..., description="Path to dataset file")
+    data_path: Optional[str] = Field(default=None, description="Path to dataset file (not used by extraction attacks)")
     dpsgd_path: Optional[str] = Field(default=None, description="Path to the DP-SGD config JSON (dpsgd_config.json)")
     # TODO: Change data_path description to be more descriptive, i.e path to target (or private) dataset.
 
@@ -221,7 +221,7 @@ class LeakProConfig(BaseModel):
     audit: AuditConfig
     target: Optional[TargetConfig] = Field(
         default=None,
-        description="Target model configuration. Required for mia/gia/minv; synthetic-data audits target a dataset.",
+        description="Target model configuration. Required for mia/gia/minv/extraction; synthetic-data audits target a dataset.",
     )
     shadow_model: Optional[ShadowModelConfig] = Field(None, description="Shadow model config")
     distillation_model: Optional[DistillationModelConfig] = Field(None, description="Distillation model config")
@@ -231,9 +231,15 @@ class LeakProConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")  # Prevent extra fields
 
     @model_validator(mode="after")
+    def _data_path_unless_extraction(self) -> "LeakProConfig":
+        if self.target is not None and self.target.data_path is None and self.audit.attack_type != "extraction":
+            raise ValueError(f"target.data_path is required for attack_type {self.audit.attack_type!r}")
+        return self
+
+    @model_validator(mode="after")
     def _require_target_for_model_attacks(self) -> "LeakProConfig":
         """Reject model-based audits that omit their target model."""
-        if self.audit.attack_type in ("mia", "gia", "minv") and self.target is None:
+        if self.audit.attack_type in ("mia", "gia", "minv", "extraction") and self.target is None:
             raise ValueError(
                 f"'target' is required when attack_type is '{self.audit.attack_type}'; "
                 "synthetic-data audits may omit it."
