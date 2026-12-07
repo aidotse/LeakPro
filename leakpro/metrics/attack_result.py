@@ -605,7 +605,7 @@ class GIAResults:
         config_name = config_name[:len(config_name)//2]
         # The id is free text built from the config (not a path; escaped wherever it is rendered).
         self.id = f"{name}{config_name}"
-        path = join_inside(path, "gradient_inversion", safe_component(name, "name"))
+        path = join_inside(os.path.join(path, "gradient_inversion"), safe_component(name, "name"))
 
         if self.images:
              # Check if path exists, otherwise create it.
@@ -639,6 +639,7 @@ class GIAResults:
         """
         latex = ""
         def _figure(image: str) -> str:
+            r"""Path of ``image`` relative to the report directory, checked for ``\includegraphics``."""
             return safe_figure_path(Path(os.path.relpath(image, save_dir)).as_posix())
 
         def _latex(
@@ -794,11 +795,11 @@ class MinvResult:
 
         """
 
-        save_path = join_inside(output_dir, "results", safe_component(self.id, "result id"))
+        save_path = join_inside(os.path.join(output_dir, "results"), safe_component(self.id, "result id"))
         self._create_dir(save_path)
 
         # Create directory for saving data objects
-        data_obj_storage = join_inside(output_dir, "data_objects")
+        data_obj_storage = os.path.join(output_dir, "data_objects")
         self._create_dir(data_obj_storage)
 
         def json_fallback(obj: Any) -> Any:

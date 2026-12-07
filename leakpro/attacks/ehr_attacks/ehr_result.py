@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+from leakpro.reporting.latex import tex_escape
 from leakpro.utils.import_helper import Self
 
 
@@ -151,6 +152,9 @@ class EHRResult(BaseModel):
     def create_results(cls, results: List[Any], save_dir: str) -> str: # noqa: ARG002, ARG003
         """Render EHR findings as a LaTeX fragment for LeakPro's report.
 
+        Result names and metric paths (keys of the engine's findings) are escaped: they contain
+        ``_`` and may contain other LaTeX specials.
+
         Returns
         -------
             LaTeX source. LeakPro compiles it only when pdflatex is present;
@@ -164,11 +168,11 @@ class EHRResult(BaseModel):
         for result in results:
             rows = _collect_rates(result.payload)
             if not rows:
-                lines.append(f"{result.result_name} & -- & -- \\\\")
+                lines.append(f"{tex_escape(result.result_name)} & -- & -- \\\\")
                 continue
             for index, row in enumerate(rows):
-                name = result.result_name if index == 0 else ""
-                lines.append(f"{name} & {row['metric']} & {row['value']:.4f} \\\\")
+                name = tex_escape(result.result_name) if index == 0 else ""
+                lines.append(f"{name} & {tex_escape(row['metric'])} & {row['value']:.4f} \\\\")
         lines.append(r"\end{tabularx}")
         lines.append(
             r"\vspace{1em}\noindent\textit{Values are attack success rates; "

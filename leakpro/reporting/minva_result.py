@@ -107,11 +107,11 @@ class MinvResult:
 
         """
 
-        save_path = join_inside(output_dir, "results", safe_component(self.id, "result id"))
+        save_path = join_inside(os.path.join(output_dir, "results"), safe_component(self.id, "result id"))
         self._create_dir(save_path)
 
         # Create directory for saving data objects
-        data_obj_storage = join_inside(output_dir, "data_objects")
+        data_obj_storage = os.path.join(output_dir, "data_objects")
         self._create_dir(data_obj_storage)
 
         def json_fallback(obj: Any) -> Any:

@@ -63,7 +63,7 @@ class InferenceResults(BaseModel):
         if not os.path.exists(path):
             os.makedirs("../../leakpro_output/results/")
         # Save the results to a file
-        save_path = join_inside(path, "inference_risk", safe_component(name, "name"))
+        save_path = join_inside(os.path.join(path, "inference_risk"), safe_component(name, "name"))
         if not os.path.exists(save_path):
             os.makedirs(save_path)
         with open(os.path.join(save_path, "data.json"), "w") as f:

@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from leakpro.attacks.ehr_attacks.ehr_result import EHRResult
 from leakpro.metrics.attack_result import GIAResults
 from leakpro.reporting import report_handler as report_module
 from leakpro.reporting.latex import safe_figure_path, tex_escape
@@ -60,6 +61,20 @@ def test_join_inside(tmp_path: Path) -> None:
     (tmp_path / "link").symlink_to(tmp_path.parent)
     with pytest.raises(ValueError, match="outside"):
         join_inside(tmp_path, "link", "x")
+
+
+def test_results_and_data_objects_may_be_symlinks(tmp_path: Path) -> None:
+    """``output_dir/results`` pointing to scratch storage, as on clusters, does not fail the save."""
+    out, scratch = tmp_path / "out", tmp_path / "scratch"
+    (scratch / "results").mkdir(parents=True)
+    (scratch / "data_objects").mkdir()
+    out.mkdir()
+    (out / "results").symlink_to(scratch / "results")
+    (out / "data_objects").symlink_to(scratch / "data_objects")
+    result = _result()
+    result.save(mock.Mock(attack_id="h"), str(out))
+    assert (scratch / "results" / result.id / "result.txt").exists()
+    assert (scratch / "data_objects" / "h.json").exists()
 
 
 def _result(name: str = "RMIA") -> MIAResult:
@@ -184,6 +199,18 @@ def test_safe_figure_path_rejects(path: str) -> None:
         safe_figure_path(path)
 
 
+def _ehr_result() -> EHRResult:
+    payload = {"record_linkage": {"hit_at_1": 0.5}, "x\\input{/etc/hostname}": {"rate": 0.25}}
+    return EHRResult.build(result_name="record_linkage", payload=payload, config={})
+
+
+def test_ehr_tex_escapes_names_and_metrics() -> None:
+    tex = EHRResult.create_results([_ehr_result()], save_dir="")
+    assert "record\\_linkage & record\\_linkage.hit\\_at\\_1 & 0.5000" in tex
+    assert "\\input" not in tex
+    assert "x\\textbackslash{}input\\{/etc/hostname\\}.rate" in tex
+
+
 requires_pdflatex = pytest.mark.skipif(shutil.which("pdflatex") is None,
                                        reason="pdflatex not installed (CI installs texlive-latex-base)")
 
@@ -201,7 +228,10 @@ def test_report_compiles_with_relative_figures(tmp_path: Path) -> None:
 
 
 @requires_pdflatex
-def test_pdflatex_cannot_read_files_outside_the_report_dir(tmp_path: Path) -> None:
+def test_pdflatex_cannot_read_files_outside_the_report_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Set by the caller, these would let paranoid mode accept absolute paths / widen the search.
+    monkeypatch.setenv("TEXMFOUTPUT", "/")
+    monkeypatch.setenv("TEXINPUTS", f"{tmp_path}//:")
     report_dir = tmp_path / "report"
     report_dir.mkdir()
     marker = tmp_path / "outside.tex"
@@ -223,7 +253,6 @@ def test_pdflatex_cannot_read_files_outside_the_report_dir(tmp_path: Path) -> No
     log = (report_dir / "LeakPro_output.log").read_text(errors="replace")
     assert "LEAKPRO-OUTSIDE-MARKER" not in log
     assert "(/etc/hostname" not in log
-    assert not (report_dir / "LeakPro_output.pdf").exists()  # -halt-on-error stops at the refused file
 
 
 def test_pdflatex_is_called_hardened_with_a_timeout(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -234,8 +263,60 @@ def test_pdflatex_is_called_hardened_with_a_timeout(tmp_path: Path, caplog: pyte
                               side_effect=subprocess.TimeoutExpired("pdflatex", 300)) as run:
         handler._compile_pdf()
     args, kwargs = run.call_args
-    assert args[0] == ["/usr/bin/pdflatex", "-no-shell-escape", "-interaction", "nonstopmode", "-halt-on-error",
-                       "LeakPro_output.tex"]
+    assert args[0] == ["/usr/bin/pdflatex", "-no-shell-escape", "-interaction", "nonstopmode", "LeakPro_output.tex"]
     assert kwargs["env"]["openin_any"] == "p" and kwargs["env"]["openout_any"] == "p"
     assert kwargs["timeout"] == 300 and kwargs["cwd"] == str(tmp_path)
     assert "did not finish within 300 s" in caplog.text
+
+
+@requires_pdflatex
+def test_report_with_ehr_results_compiles(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    handler = ReportHandler(results=[_result(), _ehr_result()], report_dir=str(tmp_path))
+    handler.create_report()
+    assert (tmp_path / "LeakPro_output.pdf").exists()
+    assert "PDF compiled" in caplog.text
+
+
+def test_pdflatex_env_drops_tex_path_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEXMFOUTPUT", "/")
+    monkeypatch.setenv("TEXINPUTS", "/etc//:")
+    monkeypatch.setenv("openin_any", "a")
+    env = report_module.pdflatex_env()
+    assert "TEXMFOUTPUT" not in env and "TEXINPUTS" not in env
+    assert env["openin_any"] == "p" and env["openout_any"] == "p"
+    assert env["PATH"] == os.environ["PATH"]
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_failed_compile_leaves_no_pdf(tmp_path: Path, caplog: pytest.LogCaptureFixture, failure: str) -> None:
+    """Neither a PDF from an earlier run nor a truncated one is left looking like this run's report."""
+    pdf = tmp_path / "LeakPro_output.pdf"
+    pdf.write_text("old report")
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:  # noqa: ARG001
+        assert not pdf.exists()
+        if failure == "timeout":
+            pdf.write_text("truncated")
+            raise subprocess.TimeoutExpired("pdflatex", 300)
+        return subprocess.CompletedProcess(args, 1)
+
+    handler = ReportHandler(results=[_result()], report_dir=str(tmp_path))
+    handler._init_pdf()
+    with mock.patch.object(report_module.shutil, "which", return_value="/usr/bin/pdflatex"), \
+            mock.patch.object(report_module.subprocess, "run", side_effect=run):
+        handler._compile_pdf()
+    assert not pdf.exists()
+    assert "no PDF report was written" in caplog.text
+
+
+def test_compile_errors_with_a_pdf_are_a_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:  # noqa: ARG001
+        (tmp_path / "LeakPro_output.pdf").write_text("pdf")
+        return subprocess.CompletedProcess(args, 1)
+
+    handler = ReportHandler(results=[_result()], report_dir=str(tmp_path))
+    handler._init_pdf()
+    with mock.patch.object(report_module.shutil, "which", return_value="/usr/bin/pdflatex"), \
+            mock.patch.object(report_module.subprocess, "run", side_effect=run):
+        handler._compile_pdf()
+    assert "the PDF report may be incomplete" in caplog.text

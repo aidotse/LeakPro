@@ -7,6 +7,7 @@
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from leakpro.attacks.ehr_attacks.ehr_result import EHRResult
 from leakpro.metrics.attack_result import GIAResults
@@ -131,6 +132,11 @@ class ReportHandler():
         with open(os.path.join(self.report_dir, TEX_FILE), "w") as f:
             f.write(self.latex_content)
 
+        # A PDF left over from an earlier run would look like this run's report if compiling fails.
+        pdf_path = os.path.join(self.report_dir, PDF_FILE)
+        log_path = os.path.join(self.report_dir, "LeakPro_output.log")
+        Path(pdf_path).unlink(missing_ok=True)
+
         pdflatex = shutil.which("pdflatex")
         if pdflatex is None:
             logger.info("Could not find pdflatex. Please install it with apt install texlive-latex-base")
@@ -147,15 +153,20 @@ class ReportHandler():
                 check=False,
             )
         except subprocess.TimeoutExpired:
+            Path(pdf_path).unlink(missing_ok=True)  # may be truncated
             logger.error(f"pdflatex did not finish within {PDFLATEX_TIMEOUT} s and was stopped; no PDF report "
-                         f"was written. See {os.path.join(self.report_dir, 'LeakPro_output.log')}.")
+                         f"was written. See {log_path}.")
             return
         except OSError as e:
             logger.error(f"Could not run pdflatex: {e}")
             return
+        if not os.path.exists(pdf_path):
+            logger.error(f"pdflatex failed (exit code {proc.returncode}); no PDF report was written. See {log_path}.")
+            return
         if proc.returncode != 0:
-            logger.error(f"pdflatex failed (exit code {proc.returncode}); see "
-                         f"{os.path.join(self.report_dir, 'LeakPro_output.log')}.")
+            # nonstopmode carries on past most errors, so the PDF exists but may be damaged in places.
+            logger.warning(f"pdflatex reported errors (exit code {proc.returncode}); the PDF report may be "
+                           f"incomplete. See {log_path}.")
             return
         logger.info("PDF compiled")
 
@@ -166,8 +177,20 @@ TEX_FILE = "LeakPro_output.tex"
 #: Seconds pdflatex may run before it is stopped.
 PDFLATEX_TIMEOUT = 300
 
-#: No shell escape, stop at the first error instead of carrying on with broken input.
-PDFLATEX_ARGS = ("-no-shell-escape", "-interaction", "nonstopmode", "-halt-on-error")
+#: Name of the PDF pdflatex writes next to ``TEX_FILE``.
+PDF_FILE = "LeakPro_output.pdf"
+
+#: No shell escape, never wait for input. Not ``-halt-on-error``: file access is limited by
+#: ``pdflatex_env`` instead, and a LaTeX error in one section should not lose the whole report.
+PDFLATEX_ARGS = ("-no-shell-escape", "-interaction", "nonstopmode")
+
+#: Variables that widen where TeX reads or writes (``TEXMFOUTPUT=/`` would let paranoid mode
+#: accept absolute paths); left out of pdflatex's environment so it uses its installed defaults.
+_TEX_PATH_VARIABLES = ("TEXINPUTS", "TEXMFOUTPUT", "TEXMFHOME", "TEXMFVAR", "TEXMFCONFIG", "TEXMFCNF",
+                       "TEXMFLOCAL", "TEXMF", "TEXMFDOTDIR", "TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFAUXTREES",
+                       "BIBINPUTS", "BSTINPUTS", "TFMFONTS", "T1FONTS", "VFFONTS", "ENCFONTS", "TEXFONTMAPS",
+                       "TEXPSHEADERS", "TEXPOOL", "TEXFORMATS", "MFINPUTS", "MPINPUTS", "openin_any",
+                       "openout_any", "shell_escape", "shell_escape_commands")
 
 
 def pdflatex_env() -> dict:
@@ -175,6 +198,9 @@ def pdflatex_env() -> dict:
 
     ``openin_any=p`` / ``openout_any=p`` ("paranoid") make TeX refuse absolute paths, ``..`` and
     dot files, so ``\input{/etc/passwd}`` in a report cannot pull local files into the PDF.
-    Files TeX finds through its own search paths (packages, fonts) still load.
+    Variables that change TeX's search or output paths are dropped from the caller's environment,
+    so files TeX finds through its own installed search paths (packages, fonts) still load but a
+    ``TEXMFOUTPUT`` or ``TEXINPUTS`` set by the caller cannot widen what it reads.
     """
-    return {**os.environ, "openin_any": "p", "openout_any": "p"}
+    env = {key: value for key, value in os.environ.items() if key not in _TEX_PATH_VARIABLES}
+    return {**env, "openin_any": "p", "openout_any": "p"}

@@ -53,6 +53,8 @@ def join_inside(base: Union[str, os.PathLike], *parts: Union[str, os.PathLike]) 
     """Join ``parts`` onto ``base`` and make sure the result stays inside ``base``.
 
     Symlinks and ``..`` are resolved before the check, so neither can lead out of ``base``.
+    ``base`` itself may be a symlink (e.g. ``results`` pointing to scratch storage): give the
+    deepest fixed directory as ``base`` and only the untrusted names as ``parts``.
 
     Args:
     ----
