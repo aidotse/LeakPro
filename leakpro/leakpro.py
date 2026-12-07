@@ -5,7 +5,10 @@
 """Main class for LeakPro."""
 
 import inspect
+import threading
 import types
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -21,9 +24,44 @@ from leakpro.input_handler.modality_extensions.image_extension import ImageAugme
 from leakpro.reporting.report_handler import ReportHandler
 from leakpro.schemas import EvalOutput, LeakProConfig, MIAMetaDataSchema, TrainingOutput
 from leakpro.utils.conversion import dataloader_to_config, get_model_init_params, loss_to_config, optimizer_to_config
-from leakpro.utils.import_helper import Any, Self, Union
+from leakpro.utils.import_helper import Any, Optional, Self, Union
 from leakpro.utils.logger import add_file_handler, logger
 from leakpro.utils.safe_io import save_json, save_state_dict
+
+#: Held while attacks are created (which re-initialises the process-wide shadow/distillation model
+#: handlers) and while an audit runs. Concurrent audits in one process would silently share those
+#: handlers, their storage paths and models, so a second one fails instead of waiting.
+_AUDIT_LOCK = threading.Lock()
+
+
+@contextmanager
+def _exclusive_audit() -> Iterator[None]:
+    """Hold ``_AUDIT_LOCK`` for the block; raise ``RuntimeError`` at once if another audit holds it."""
+    if not _AUDIT_LOCK.acquire(blocking=False):
+        raise RuntimeError(
+            "Another LeakPro audit is already running in this process. Audits share process-wide state; "
+            "run them one after another or in separate processes."
+        )
+    try:
+        yield
+    finally:
+        _AUDIT_LOCK.release()
+
+
+def _shared_handlers_generation(attack_scheduler: AttackScheduler) -> Optional[int]:
+    """Generation of the process-wide shadow/distillation model handlers, if this audit's attacks use them.
+
+    ``None`` when they do not (GIA/MINV audits, MIA audits of attacks that need neither handler):
+    such an audit is not affected when a later ``LeakPro`` object replaces the handlers.
+    """
+    factory = attack_scheduler.attack_factory
+    if not hasattr(factory, "handlers_generation"):
+        return None
+    uses_handlers = any(getattr(attack, "requires_shadow_models", True)
+                        or getattr(attack, "requires_distillation_models", True)
+                        for attack in attack_scheduler.attacks)
+    return factory.handlers_generation if uses_handlers else None
+
 
 modality_extensions = {"tabular": None,
                        "image":ImageAugmentor,
@@ -69,19 +107,23 @@ class LeakPro:
         self.report_dir = f"{configs.audit.output_dir}/results"
         Path(self.report_dir).mkdir(parents=True, exist_ok=True)
 
-        # Set folder for logger
-        log_path = f"{configs.audit.output_dir}/{logger.name}.log"
-        add_file_handler(logger, log_path)
+        # Creating the attacks (re)initialises the process-wide shadow/distillation model handlers,
+        # so it must not happen while another audit runs. The lock is taken before the log file
+        # handler is attached, so a refused audit does not leave a handler on the shared logger.
+        with _exclusive_audit():
+            # Set folder for logger
+            self._log_path = f"{configs.audit.output_dir}/{logger.name}.log"
+            add_file_handler(logger, self._log_path)
 
-        # Initialize handler and attack scheduler
-        # Synthetic-data audits interrogate a dataset rather than a trained
-        # model; their handler needs no train/eval wiring, so that path is
-        # prepared separately.
-        if configs.audit.attack_type == "synthetic":
-            self.handler = self.setup_synthetic_handler(user_input_handler, configs)
-        else:
-            self.handler = self.setup_handler(user_input_handler, configs, model_handler)
-        self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
+            # Initialize handler and attack scheduler. Synthetic-data audits interrogate a dataset
+            # rather than a trained model; their handler needs no train/eval wiring, so that path
+            # is prepared separately.
+            if configs.audit.attack_type == "synthetic":
+                self.handler = self.setup_synthetic_handler(user_input_handler, configs)
+            else:
+                self.handler = self.setup_handler(user_input_handler, configs, model_handler)
+            self.attack_scheduler = AttackScheduler(self.handler, output_dir=configs.audit.output_dir)
+            self._handlers_generation = _shared_handlers_generation(self.attack_scheduler)
 
     def setup_handler(self:Self, user_input_handler:AbstractInputHandler, configs:dict,
                       model_handler:AbstractInputHandler = None) -> None:
@@ -222,26 +264,40 @@ class LeakPro:
         return path
 
     def run_audit(self:Self, create_pdf: bool = False, use_optuna: bool = False) -> list[Any]:
-        """Run the audit."""
+        """Run the audit.
 
-        audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
-        results = [entry["result_object"] for entry in audit_results]
+        Audits share process-wide state (the shadow and distillation model handlers), so only one
+        audit runs at a time in a process: a second concurrent call raises ``RuntimeError``, as
+        does running an audit whose handlers were replaced by a ``LeakPro`` object created later.
+        """
+        with _exclusive_audit():
+            if (self._handlers_generation is not None
+                    and self.attack_scheduler.attack_factory.handlers_generation != self._handlers_generation):
+                raise RuntimeError(
+                    "Another LeakPro object was created after this one and replaced the shadow/distillation "
+                    "model handlers this audit would use. Create the LeakPro object again right before "
+                    "calling run_audit(), or run the audits in separate processes."
+                )
+            # A LeakPro object created after this one moved the log to its own file.
+            add_file_handler(logger, self._log_path)
+            audit_results = self.attack_scheduler.run_attacks(use_optuna=use_optuna)
+            results = [entry["result_object"] for entry in audit_results]
 
-        # EHR results include an HTML/text report with baselines and controls.
-        from leakpro.attacks.ehr_attacks.ehr_result import write_engine_reports  # noqa: PLC0415
+            # EHR results include an HTML/text report with baselines and controls.
+            from leakpro.attacks.ehr_attacks.ehr_result import write_engine_reports  # noqa: PLC0415
 
-        try:
-            paths = write_engine_reports(results, self.report_dir)
-            if paths:
-                logger.info(f"EHR report written: {paths['html']}")
-        except Exception as e:  # noqa: BLE001 - keep framework reporting independent
-            logger.info(f"Could not write the EHR engine report: {e}")
+            try:
+                paths = write_engine_reports(results, self.report_dir)
+                if paths:
+                    logger.info(f"EHR report written: {paths['html']}")
+            except Exception as e:  # noqa: BLE001 - keep framework reporting independent
+                logger.info(f"Could not write the EHR engine report: {e}")
 
-        if create_pdf:
-            logger.info("Creating PDF report")
-            report_handler = ReportHandler(results=results, report_dir=self.report_dir)
-            # Create the report by compiling the latex text
-            report_handler.create_report()
+            if create_pdf:
+                logger.info("Creating PDF report")
+                report_handler = ReportHandler(results=results, report_dir=self.report_dir)
+                # Create the report by compiling the latex text
+                report_handler.create_report()
 
         logger.info("Auditing completed")
         return results

@@ -12,6 +12,7 @@ import numpy as np
 from leakpro.attacks.utils.diff_mi.setup import DiffMiConfig
 from leakpro.schemas import MinvResultSchema
 from leakpro.utils.import_helper import Any, Self
+from leakpro.utils.names import join_inside, safe_component
 
 
 class MinvResult:
@@ -36,8 +37,8 @@ class MinvResult:
             None
 
         """
-        self.name = result_name
-        self.id = result_id
+        self.name = safe_component(result_name, "result_name")
+        self.id = safe_component(result_id, "result id")
 
     @classmethod
     def from_metrics(cls,
@@ -106,11 +107,11 @@ class MinvResult:
 
         """
 
-        save_path = f"{output_dir}/results/{self.id}"
+        save_path = join_inside(os.path.join(output_dir, "results"), safe_component(self.id, "result id"))
         self._create_dir(save_path)
 
         # Create directory for saving data objects
-        data_obj_storage = f"{output_dir}/data_objects/"
+        data_obj_storage = os.path.join(output_dir, "data_objects")
         self._create_dir(data_obj_storage)
 
         def json_fallback(obj: Any) -> Any:
@@ -122,9 +123,9 @@ class MinvResult:
             raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
         # Save the results to a file in data objects using attack hash
-        with open(f"{data_obj_storage}{self.result.id}.json", "w") as f:
+        with open(join_inside(data_obj_storage, f"{self.result.id}.json"), "w") as f:
             json.dump(self.result.model_dump(), f, default=json_fallback)
 
         # Store results for user output
-        with open(f"{save_path}/result.txt", "w") as f:
+        with open(os.path.join(save_path, "result.txt"), "w") as f:
             f.write(str(self.result.model_dump()))

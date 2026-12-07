@@ -286,6 +286,7 @@ from .security import (
     LOG_LINES,
     MAX_QUEUED,
     UploadLimitMiddleware,
+    audit_workers_warning,
     bearer_from_header,
     check_free_space,
     client_error,
@@ -336,8 +337,8 @@ _jobs: dict[str, dict[str, Any]] = {}
 _job_logs: dict[str, JobLog] = {}
 
 # Training and audits get separate pools, so queued trainings can never hold the
-# workers an audit needs. One model trains at a time; LEAKPRO_WEBAPP_AUDIT_WORKERS
-# audits may run at once (default 1).
+# workers an audit needs. One model trains at a time, and so does one audit for now:
+# LEAKPRO_WEBAPP_AUDIT_WORKERS is capped to 1 until audits run in their own process (F-20).
 _train_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leakpro-train")
 _audit_executor = ThreadPoolExecutor(max_workers=AUDIT_WORKERS, thread_name_prefix="leakpro-audit")
 _EXECUTORS = {"train": _train_executor, "audit": _audit_executor}
@@ -714,6 +715,8 @@ async def lifespan(_app: FastAPI):
         tempfile.tempdir = str(spool)
     expiry = asyncio.create_task(_expire_jobs_hourly()) if JOB_TTL_DAYS > 0 else None
     _logger.info("\n%s", startup_banner())
+    if audit_workers_warning():
+        _logger.warning(audit_workers_warning())
     try:
         yield
     finally:

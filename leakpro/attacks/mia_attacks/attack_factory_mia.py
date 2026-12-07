@@ -51,6 +51,9 @@ class AttackFactoryMIA:
     # Shared variables for all attacks
     shadow_model_handler = None
     distillation_model_handler = None
+    #: Incremented each time create_attack (re)initialises the shared handlers above. LeakPro
+    #: compares it to detect that a later LeakPro object replaced the handlers its attacks use.
+    handlers_generation = 0
 
     @classmethod
     def create_attack(cls, name: str, attack_config: dict, handler: MIAHandler) -> AbstractMIA:  # noqa: ANN102
@@ -84,6 +87,7 @@ class AttackFactoryMIA:
             else:
                 logger.info("Shadow model handler singleton already exists, updating state")
             AttackFactoryMIA.shadow_model_handler = ShadowModelHandler(handler)
+            AttackFactoryMIA.handlers_generation += 1
 
         if getattr(attack_cls, "requires_distillation_models", True):
             if AttackFactoryMIA.distillation_model_handler is None:
@@ -91,6 +95,7 @@ class AttackFactoryMIA:
             else:
                 logger.info("Distillation model handler singleton already exists, updating state")
             AttackFactoryMIA.distillation_model_handler = DistillationModelHandler(handler)
+            AttackFactoryMIA.handlers_generation += 1
 
         attack_object = attack_cls(handler, attack_config)
         attack_object.set_effective_optuna_metadata(attack_config) # remove optuna metadata if params not will be optimized

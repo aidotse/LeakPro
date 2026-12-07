@@ -64,9 +64,11 @@ Configuration (all optional, read from the environment at import time):
 ``LEAKPRO_WEBAPP_AUDIT_WORKERS``
     Audits that may run at the same time (integer >= 1). Default 1. Training
     always runs one model at a time, in its own worker, so it never blocks
-    audits. **Values above 1 are unsafe** until each job runs in its own
-    process (F-20): concurrent audits share ``sys.path``/``sys.modules`` and
-    GPU memory.
+    audits. **Values above 1 are currently capped to 1** (with a startup
+    warning) until each audit runs in its own process (F-20): audits in one
+    process share LeakPro's shadow-model handlers, ``sys.path``/``sys.modules``
+    and GPU memory, so LeakPro refuses a second concurrent audit with
+    ``RuntimeError``.
 ``LEAKPRO_WEBAPP_MAX_QUEUED``
     Trainings, and separately audits, that may wait for a worker (integer
     >= 1). Default 8. Further ``/train`` or ``/start`` calls get 429. A
@@ -166,10 +168,21 @@ def _int_env(name: str, default: int, minimum: int) -> int:
     return value
 
 
-#: Audits that may run at the same time. Values above 1 are unsafe until every
-#: job runs in its own process (F-20): concurrent audits share sys.path,
-#: sys.modules and GPU memory.
-AUDIT_WORKERS = _int_env("LEAKPRO_WEBAPP_AUDIT_WORKERS", 1, minimum=1)
+#: Audits LEAKPRO_WEBAPP_AUDIT_WORKERS asks to run at the same time.
+AUDIT_WORKERS_REQUESTED = _int_env("LEAKPRO_WEBAPP_AUDIT_WORKERS", 1, minimum=1)
+
+#: Audits that do run at the same time: capped to 1 until every audit runs in its own process
+#: (F-20). Concurrent audits in one process share LeakPro's shadow/distillation model handlers
+#: (the library refuses a second concurrent audit), sys.path, sys.modules and GPU memory.
+AUDIT_WORKERS = 1
+
+
+def audit_workers_warning() -> str | None:
+    """Startup warning when LEAKPRO_WEBAPP_AUDIT_WORKERS asked for more audits than are allowed."""
+    if AUDIT_WORKERS_REQUESTED <= AUDIT_WORKERS:
+        return None
+    return (f"LEAKPRO_WEBAPP_AUDIT_WORKERS={AUDIT_WORKERS_REQUESTED} is capped to {AUDIT_WORKERS}: "
+            "concurrent audits are not supported until each audit runs in its own process; see F-20")
 
 #: Trainings / audits that may wait for a worker; more submissions get 429.
 MAX_QUEUED = _int_env("LEAKPRO_WEBAPP_MAX_QUEUED", 8, minimum=1)
@@ -514,6 +527,8 @@ def startup_banner(host: str | None = None) -> str:
         f"  max upload: {MAX_UPLOAD_BYTES // (1024 * 1024)} MB",
         f"  workers   : 1 training, {AUDIT_WORKERS} audit; up to {MAX_QUEUED} waiting each",
     ]
+    if audit_workers_warning():
+        lines.append(f"              ({audit_workers_warning()})")
     if host:
         lines.append(f"  bind host : {host}")
     if TOKEN_WAS_GENERATED:

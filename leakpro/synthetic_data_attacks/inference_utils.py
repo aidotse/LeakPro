@@ -12,9 +12,11 @@ import random
 from pandas import DataFrame
 from pydantic import BaseModel
 
+from leakpro.reporting.latex import safe_figure_path, tex_escape
 from leakpro.synthetic_data_attacks.anonymeter.evaluators.inference_evaluator import InferenceEvaluator
 from leakpro.synthetic_data_attacks.utils import load_res_json_file, save_res_json_file
 from leakpro.utils.import_helper import List, Self, Union
+from leakpro.utils.names import join_inside, safe_component
 
 
 class InferenceResults(BaseModel):
@@ -61,15 +63,16 @@ class InferenceResults(BaseModel):
         if not os.path.exists(path):
             os.makedirs("../../leakpro_output/results/")
         # Save the results to a file
-        if not os.path.exists(f"{path}/inference_risk/{name}"):
-            os.makedirs(f"{path}/inference_risk/{name}")
-        with open(f"{path}/inference_risk/{name}/data.json", "w") as f:
+        save_path = join_inside(os.path.join(path, "inference_risk"), safe_component(name, "name"))
+        if not os.path.exists(save_path):
+            os.makedirs(save_path)
+        with open(os.path.join(save_path, "data.json"), "w") as f:
             json.dump(data, f)
         self.plot(
             worst_case_flag = self.worst_case_flag,
             show = False,
             save = True,
-            save_path = f"{path}/inference_risk/{name}",
+            save_path = save_path,
             save_name = name
         )
 
@@ -117,9 +120,9 @@ class InferenceResults(BaseModel):
         def _latex(save_name: str) -> str:
             """Latex method for InferenceResults."""
             return f"""
-            \\subsection{{{" ".join(save_name.split("_"))}}}
+            \\subsection{{{tex_escape(" ".join(save_name.split("_")))}}}
             \\begin{{figure}}[ht]
-            \\includegraphics[width=0.8\\textwidth]{{{save_name}}}
+            \\includegraphics[width=0.8\\textwidth]{{{safe_figure_path(save_name)}}}
             \\caption{{Original}}
             \\end{{figure}}
             """

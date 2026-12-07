@@ -4,10 +4,14 @@
 #
 """Implementation of the Report module."""
 
+import os
+import shutil
 import subprocess
+from pathlib import Path
 
 from leakpro.attacks.ehr_attacks.ehr_result import EHRResult
 from leakpro.metrics.attack_result import GIAResults
+from leakpro.reporting.latex import tex_escape
 from leakpro.reporting.mia_result import MIAResult
 from leakpro.risk.render import to_latex
 from leakpro.risk.schemas import RiskAssessment
@@ -83,7 +87,7 @@ class ReportHandler():
                 self.pdf_results[result_type].append(latex_results)
 
             except Exception as e:
-                logger.info(f"Error in results all: {result_class}, {e}")
+                logger.warning(f"Could not add {result_type} results to the report: {e}")
 
     def create_report(self:Self) -> None:
         """Method to create PDF report."""
@@ -103,7 +107,7 @@ class ReportHandler():
         # Append all results to the document
         for result_type in self.leakpro_types:
             if len(self.pdf_results[result_type]) > 0:
-                self.latex_content += f"""\\section{{{result_type}}}"""
+                self.latex_content += f"""\\section{{{tex_escape(result_type)}}}"""
                 for res in self.pdf_results[result_type]:
                     self.latex_content += res
 
@@ -125,21 +129,78 @@ class ReportHandler():
         self.latex_content += """
         \\end{document}
         """
-        with open(f"{self.report_dir}/LeakPro_output.tex", "w") as f:
+        with open(os.path.join(self.report_dir, TEX_FILE), "w") as f:
             f.write(self.latex_content)
 
+        # A PDF left over from an earlier run would look like this run's report if compiling fails.
+        pdf_path = os.path.join(self.report_dir, PDF_FILE)
+        log_path = os.path.join(self.report_dir, "LeakPro_output.log")
+        Path(pdf_path).unlink(missing_ok=True)
+
+        pdflatex = shutil.which("pdflatex")
+        if pdflatex is None:
+            logger.info("Could not find pdflatex. Please install it with apt install texlive-latex-base")
+            return
         try:
-            # Check if pdflatex is installed
-            check = subprocess.check_output(["which", "pdflatex"], universal_newlines=True) # noqa: S607 S603
-            if "pdflatex" not in check:
-                logger.info("Could not find pdflatex installed\
-                                 \nPlease install pdflatex with apt install texlive-latex-base")
+            proc = subprocess.run(  # noqa: S603
+                [pdflatex, *PDFLATEX_ARGS, TEX_FILE],
+                cwd=self.report_dir,
+                env=pdflatex_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=PDFLATEX_TIMEOUT,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            Path(pdf_path).unlink(missing_ok=True)  # may be truncated
+            logger.error(f"pdflatex did not finish within {PDFLATEX_TIMEOUT} s and was stopped; no PDF report "
+                         f"was written. See {log_path}.")
+            return
+        except OSError as e:
+            logger.error(f"Could not run pdflatex: {e}")
+            return
+        if not os.path.exists(pdf_path):
+            logger.error(f"pdflatex failed (exit code {proc.returncode}); no PDF report was written. See {log_path}.")
+            return
+        if proc.returncode != 0:
+            # nonstopmode carries on past most errors, so the PDF exists but may be damaged in places.
+            logger.warning(f"pdflatex reported errors (exit code {proc.returncode}); the PDF report may be "
+                           f"incomplete. See {log_path}.")
+            return
+        logger.info("PDF compiled")
 
-            cmd = ["pdflatex", "-interaction", "nonstopmode", "LeakPro_output.tex"]
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, cwd=f"{self.report_dir}") # noqa: S603
-            proc.communicate()
-            logger.info("PDF compiled")
 
-        except Exception as e:
-            logger.info(f"Could not compile PDF: {e}")
-            logger.info("Make sure to install pdflatex with apt install texlive-latex-base")
+#: Name of the generated LaTeX file inside the report directory.
+TEX_FILE = "LeakPro_output.tex"
+
+#: Seconds pdflatex may run before it is stopped.
+PDFLATEX_TIMEOUT = 300
+
+#: Name of the PDF pdflatex writes next to ``TEX_FILE``.
+PDF_FILE = "LeakPro_output.pdf"
+
+#: No shell escape, never wait for input. Not ``-halt-on-error``: file access is limited by
+#: ``pdflatex_env`` instead, and a LaTeX error in one section should not lose the whole report.
+PDFLATEX_ARGS = ("-no-shell-escape", "-interaction", "nonstopmode")
+
+#: Variables that widen where TeX reads or writes (``TEXMFOUTPUT=/`` would let paranoid mode
+#: accept absolute paths); left out of pdflatex's environment so it uses its installed defaults.
+_TEX_PATH_VARIABLES = ("TEXINPUTS", "TEXMFOUTPUT", "TEXMFHOME", "TEXMFVAR", "TEXMFCONFIG", "TEXMFCNF",
+                       "TEXMFLOCAL", "TEXMF", "TEXMFDOTDIR", "TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFAUXTREES",
+                       "BIBINPUTS", "BSTINPUTS", "TFMFONTS", "T1FONTS", "VFFONTS", "ENCFONTS", "TEXFONTMAPS",
+                       "TEXPSHEADERS", "TEXPOOL", "TEXFORMATS", "MFINPUTS", "MPINPUTS", "openin_any",
+                       "openout_any", "shell_escape", "shell_escape_commands")
+
+
+def pdflatex_env() -> dict:
+    r"""Environment for pdflatex: TeX may only read and write files below the report directory.
+
+    ``openin_any=p`` / ``openout_any=p`` ("paranoid") make TeX refuse absolute paths, ``..`` and
+    dot files, so ``\input{/etc/passwd}`` in a report cannot pull local files into the PDF.
+    Variables that change TeX's search or output paths are dropped from the caller's environment,
+    so files TeX finds through its own installed search paths (packages, fonts) still load but a
+    ``TEXMFOUTPUT`` or ``TEXINPUTS`` set by the caller cannot widen what it reads.
+    """
+    env = {key: value for key, value in os.environ.items() if key not in _TEX_PATH_VARIABLES}
+    return {**env, "openin_any": "p", "openout_any": "p"}

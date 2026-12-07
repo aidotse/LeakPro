@@ -7,17 +7,23 @@
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.metrics import auc
 
+from leakpro.reporting.latex import safe_figure_path, tex_escape
 from leakpro.reporting.report_utils import reduce_to_unique_labels
 from leakpro.schemas import MIAResultSchema
 from leakpro.utils.import_helper import Any, Self, Union
 from leakpro.utils.logger import logger
+from leakpro.utils.names import MAX_COMPONENT_LENGTH, join_inside, safe_component
 from leakpro.utils.save_load import hash_config
+
+#: Length of the config hash appended to the result name to form the result id.
+_ID_HASH_LENGTH = 16
 
 
 class MIAResult:
@@ -154,14 +160,16 @@ class MIAResult:
         self.true = np.ravel(true_membership)
         #: Population index per scored point (set by from_full_scores when the attack reports it).
         self.audit_indices = None
-        self.result_name = result_name
+        # The id is "<result_name>-<16-char config hash>", so leave room for the suffix.
+        self.result_name = safe_component(result_name, "result_name",
+                                          max_length=MAX_COMPONENT_LENGTH - 1 - _ID_HASH_LENGTH)
         self.metadata = metadata
         self.result_config = self._safe_model_dump(self.metadata)
 
         # Generate a unique hash for the result based on its configuration.
-        hased_config = hash_config(self.result_config)[:16]
+        hased_config = hash_config(self.result_config)[:_ID_HASH_LENGTH]
         logger.info(f"Generated hash for {self.result_name} MIAResult config: {hased_config} with config: {self.result_config}")
-        self.id = f"{self.result_name}-{hased_config}"
+        self.id = safe_component(f"{self.result_name}-{hased_config}", "result id")
 
     def _make_result_object(self) -> MIAResultSchema:
         return MIAResultSchema(
@@ -387,11 +395,11 @@ class MIAResult:
         """Save the MIAResults to disk."""
 
         attack_name = attack_obj.__class__.__name__.lower()
-        save_path = f"{output_dir}/results/{self.id}"
+        save_path = join_inside(os.path.join(output_dir, "results"), safe_component(self.id, "result id"))
         self._create_dir(save_path)
 
         # Create directory for saving data objects
-        data_obj_storage = f"{output_dir}/data_objects/"
+        data_obj_storage = os.path.join(output_dir, "data_objects")
         self._create_dir(data_obj_storage)
 
         def json_fallback(obj: Any) -> Any:
@@ -403,15 +411,15 @@ class MIAResult:
             raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
 
         # Save the results to a file in data objects using attack hash
-        with open(f"{data_obj_storage}{attack_obj.attack_id}.json", "w") as f:
+        with open(join_inside(data_obj_storage, f"{attack_obj.attack_id}.json"), "w") as f:
             json.dump(self.result.model_dump(), f, default=json_fallback)
 
         # Store results for user output
-        with open(f"{save_path}/result.txt", "w") as f:
+        with open(os.path.join(save_path, "result.txt"), "w") as f:
             f.write(str(self.result.model_dump()))
 
         # Store config as JSON
-        with open(f"{save_path}/config.json", "w") as f:
+        with open(os.path.join(save_path, "config.json"), "w") as f:
             json.dump(self.result.model_dump()["config"], f, default=json_fallback)
 
         # Create ROC plot
@@ -427,7 +435,7 @@ class MIAResult:
     def create_signal_histogram(self:Self, save_path: str) -> None:
         """Method to create Signal Histogram."""
 
-        filename = f"{save_path}/SignalHistogram"
+        filename = os.path.join(save_path, "SignalHistogram")
         values = np.array(self.signal_values).ravel()
         labels = np.array(self.true).ravel()
 
@@ -501,7 +509,7 @@ class MIAResult:
 
         """
 
-        filename = f"{save_dir}/ROC"
+        filename = os.path.join(save_dir, "ROC")
 
         # Create plot for results
         assert isinstance(result_objects, list), "Results must be a list of MIAResult objects"
@@ -546,30 +554,38 @@ class MIAResult:
         attack_results = [result for result in results if not (result.id in seen_ids or seen_ids.add(result.id))]
         # Create plot for all results
         MIAResult.create_roc_plot(attack_results, save_dir)
-        latex += MIAResult._latex(attack_results, save_dir = save_dir, section_title = "All results")
+        latex += MIAResult._latex(attack_results, save_dir = save_dir, section_title = "All results",
+                                  report_dir = save_dir)
 
         # Create individual plot for results
         for res in attack_results:
-            attack_folder = f"{save_dir}/{res.id}"
+            attack_folder = join_inside(save_dir, safe_component(res.id, "result id"))
             if not os.path.exists(attack_folder):
                 os.makedirs(attack_folder)
             MIAResult.create_roc_plot([res], attack_folder)
-            latex += MIAResult._latex([res], save_dir = attack_folder, section_title = res.id)
+            latex += MIAResult._latex([res], save_dir = attack_folder, section_title = res.id, report_dir = save_dir)
 
         return latex
 
     @staticmethod
     def _latex(
             results: list,
-            save_dir: str, # noqa: ARG004
-            section_title: str
+            save_dir: str,
+            section_title: str,
+            report_dir: Optional[str] = None,
         ) -> str:
-        """Latex method for MIAResult."""
-        image_path = os.path.abspath(os.path.join(save_dir, "ROC.png")).replace("_", "\\_")
+        """Latex method for MIAResult.
+
+        The figure is referenced relative to ``report_dir`` (the directory pdflatex runs in;
+        defaults to ``save_dir``), because the hardened pdflatex run refuses absolute paths.
+        Every name and id is LaTeX-escaped.
+        """
+        image_path = Path(os.path.relpath(os.path.join(save_dir, "ROC.png"), report_dir or save_dir)).as_posix()
+        safe_figure_path(image_path)
 
         # Input mia results image
         latex_content = f"""
-        \\subsection{{{" ".join(section_title.split("_"))}}}
+        \\subsection{{{tex_escape(" ".join(section_title.split("_")))}}}
         \\begin{{figure}}[ht]
         \\centering
         \\includegraphics[width=0.8\\textwidth]{{{image_path}}}
@@ -584,15 +600,16 @@ class MIAResult:
 
         # Convert config to latex table input
         def config_latex_style(config: str) -> str:
-            config = " \\\\ ".join(config.split("-")[1:])
-            config = "-".join(config.split("_"))
-            return f"""\\shortstack{{{config}}}"""
+            parts = [tex_escape("-".join(part.split("_"))) for part in config.split("-")[1:]]
+            # Join outside the f-string: a backslash inside a replacement field is a SyntaxError before Python 3.12.
+            stacked = " \\\\ ".join(parts)
+            return f"""\\shortstack{{{stacked}}}"""
 
         # Append all mia results to table
         for res in results:
             config = config_latex_style(res.id)
             latex_content += f"""
-            {"-".join(res.result_name.split("_"))} & {config} & {res.fixed_fpr_table["TPR@10%FPR"]} & {res.fixed_fpr_table["TPR@1%FPR"]} & {res.fixed_fpr_table["TPR@0.1%FPR"]} & {res.fixed_fpr_table["TPR@0%FPR"]} \\\\ \\hline """ # noqa: E501
+            {tex_escape("-".join(res.result_name.split("_")))} & {config} & {res.fixed_fpr_table["TPR@10%FPR"]} & {res.fixed_fpr_table["TPR@1%FPR"]} & {res.fixed_fpr_table["TPR@0.1%FPR"]} & {res.fixed_fpr_table["TPR@0%FPR"]} \\\\ \\hline """ # noqa: E501
         latex_content += """
         \\end{tabularx}
         }

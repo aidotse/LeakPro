@@ -202,8 +202,8 @@ def test_ehr_result_is_accepted_by_leakpro_report(tmp_path: Path) -> None:
 
     tex = (tmp_path / "LeakPro_output.tex").read_text(encoding="utf-8")
     assert "EHRResult" in tex
-    # The engine's numbers make it into the document, not just the headings.
-    assert "ehr_audit" in tex
+    # The engine's numbers make it into the document, not just the headings (names LaTeX-escaped).
+    assert "ehr\\_audit" in tex
     assert "0.4219" in tex
 
 
